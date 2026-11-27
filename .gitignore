@@ -1,0 +1,33 @@
+/.local/
+/target/
+/dist/
+/.vscode/
+/installer/Output/
+/bin/
+*.exe
+*.msi
+*.msix
+*.pdb
+*.obj
+*.res
+*.tmp
+*.log
+*.zip
+
+# Profiles, caches and local credentials
+*.csv
+*.cer
+*.pfx
+*.p12
+*.key
+.env*
+/Profile/
+/WebView2/
+*.WebView2/
+/EBWebView/
+/User Data/
+/favicons/
+vault.sqlite*
+Login Data*
+/browser.json
+/config.json

@@ -1,0 +1,1157 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use winit::platform::windows::WindowAttributesExtWindows;
+
+mod adblock;
+mod bookmarks;
+mod browser;
+mod favicon;
+mod memory;
+mod storage;
+mod ui;
+mod vault;
+
+use browser::{Browser, Event, Shortcut};
+use std::{
+    error::Error,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use ui::{Action, Menu, Popup, Shell};
+use winit::{
+    application::ApplicationHandler,
+    dpi::LogicalSize,
+    event::{ElementState, MouseButton, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    keyboard::{KeyCode, ModifiersState, PhysicalKey},
+    window::{Theme, Window, WindowId},
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum WindowCommand {
+    Minimize,
+    ToggleMaximized,
+    ToggleFullscreen,
+    Fullscreen(bool),
+}
+
+const UPDATE_INTERVAL: Duration = Duration::from_secs(2);
+
+fn main() {
+    if let Err(error) = run() {
+        show_startup_error(&error.to_string());
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    // Set before creating any WebView2 environment or application worker.
+    std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF000000");
+    unsafe {
+        windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::w!(
+            "sheijuro.Silent.Browser"
+        ))?;
+    }
+    let event_loop = EventLoop::<Event>::with_user_event().build()?;
+    let browser = Browser::new(event_loop.create_proxy());
+    browser.prepare_profile()?;
+    let mut shell = Shell::default();
+    shell.icons.connect(event_loop.create_proxy());
+    let mut app = App {
+        events: event_loop.create_proxy(),
+        geometry_dirty: false,
+        browser,
+        shell,
+        renderer: None,
+        window: None,
+        modifiers: ModifiersState::empty(),
+
+        next_frame: None,
+        prewarm_at: None,
+        popup_window: None,
+        popup_anchor: None,
+        popup_due: None,
+        popup_icons: Default::default(),
+    };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+struct App {
+    events: EventLoopProxy<Event>,
+    geometry_dirty: bool,
+    browser: Browser,
+    shell: Shell,
+    renderer: Option<Renderer>,
+    window: Option<Arc<Window>>,
+    modifiers: ModifiersState,
+
+    next_frame: Option<Instant>,
+    prewarm_at: Option<Instant>,
+    popup_window: Option<(Arc<Window>, Renderer)>,
+    popup_anchor: Option<egui::Pos2>,
+    popup_due: Option<Instant>,
+    popup_icons: crate::favicon::Favicons,
+}
+
+impl App {
+    fn redraw_main(&mut self, window: &Window, event_loop: &ActiveEventLoop) {
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 || window.is_minimized() == Some(true) {
+            return;
+        }
+        if std::mem::take(&mut self.geometry_dirty) {
+            self.browser.resize_to(window, size);
+            if self.shell.menu.is_some() || self.shell.popup.is_some() {
+                self.position_popup(window);
+            }
+        }
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        let mut actions = Vec::new();
+        let zooming = self.browser.advance_zoom();
+        let mut icons_uploaded = false;
+        self.next_frame = renderer.draw(window, |ctx| {
+            if !icons_uploaded {
+                self.shell.icons.upload_ready(ctx);
+                icons_uploaded = true;
+            }
+            self.shell.draw(ctx, &self.browser, &mut actions, window.fullscreen().is_some());
+            if zooming {
+                ctx.request_repaint();
+            }
+        });
+        if !actions.is_empty() {
+            for action in actions {
+                self.handle_action(action, window, event_loop);
+            }
+            self.show_popup(event_loop, window);
+            self.schedule_main_frame();
+        }
+    }
+
+    fn redraw_popup(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(owner) = self.window.clone() else {
+            return;
+        };
+        let Some((popup, renderer)) = self.popup_window.as_mut() else {
+            return;
+        };
+        if popup.is_visible() != Some(true) {
+            return;
+        }
+        let mut actions = Vec::new();
+        std::mem::swap(&mut self.shell.icons, &mut self.popup_icons);
+        let mut icons_uploaded = false;
+        self.popup_due = renderer.draw(popup, |ctx| {
+            if !icons_uploaded {
+                self.shell.icons.upload_ready(ctx);
+                icons_uploaded = true;
+            }
+            self.shell.draw_popup(ctx, &self.browser, &mut actions);
+        });
+        std::mem::swap(&mut self.shell.icons, &mut self.popup_icons);
+        if !actions.is_empty() {
+            for action in actions {
+                self.handle_action(action, &owner, event_loop);
+            }
+            self.show_popup(event_loop, &owner);
+            self.schedule_main_frame();
+        }
+    }
+
+    fn schedule_main_frame(&mut self) {
+        self.next_frame = Some(Instant::now());
+    }
+
+    fn set_menu(&mut self, menu: Option<Menu>) {
+        if menu != Some(Menu::Passwords) {
+            self.shell.leave_passwords();
+        }
+        let entering_settings = menu == Some(Menu::Settings) && self.shell.menu != menu;
+        self.shell.menu = menu;
+        if entering_settings {
+            self.browser.bookmark_job(bookmarks::Job::Detect);
+        }
+        self.shell.popup = None;
+        self.popup_anchor = None;
+        if menu.is_some() {
+            self.browser.suggestions = false;
+            if let Some(window) = &self.window {
+                self.browser.resize(window);
+            }
+        } else if let Some((window, _)) = &self.popup_window {
+            window.set_visible(false);
+            self.popup_due = None;
+        }
+    }
+    fn position_popup(&self, owner: &Window) {
+        let Some((window, _)) = &self.popup_window else {
+            return;
+        };
+        let Ok(origin) = owner.inner_position() else {
+            return;
+        };
+        let scale = owner.scale_factor();
+        let client = owner.inner_size();
+        let width = if self.shell.menu.is_some() {
+            380.
+        } else if matches!(self.shell.popup, Some(Popup::Find | Popup::Edit(_))) {
+            340.
+        } else {
+            264.
+        };
+        let height = if self.shell.menu.is_some() {
+            520.
+        } else {
+            match self.shell.popup {
+                Some(Popup::Tab(_)) => 350.,
+                Some(Popup::Bookmark(Some(_))) => 244.,
+                Some(Popup::Bookmark(None)) => 100.,
+                Some(Popup::Edit(_)) => 174.,
+                _ => 44.,
+            }
+        };
+        let logical_width = f64::min(width, f64::from(client.width) / scale);
+        let header = self.browser.content_top(owner);
+        let logical_height = f64::min(
+            height,
+            (f64::from(client.height) / scale - f64::from(header)).max(44.),
+        );
+        let max_x = (f64::from(client.width) / scale - logical_width - 8.).max(0.);
+        let x = self
+            .popup_anchor
+            .map_or(max_x, |p| f64::from(p.x).clamp(0., max_x));
+        let y = self
+            .popup_anchor
+            .map_or(f64::from(header) + 5., |p| f64::from(p.y) + 2.);
+        let y = y.min((f64::from(client.height) / scale - logical_height).max(0.));
+        let size = LogicalSize::new(logical_width, logical_height);
+        if window.inner_size() != size.to_physical(window.scale_factor()) {
+            let _ = window.request_inner_size(size);
+        }
+        let position = winit::dpi::PhysicalPosition::new(
+            origin.x + (x * scale).round() as i32,
+            origin.y + (y * scale).round() as i32,
+        );
+        if window.outer_position().ok() != Some(position) {
+            window.set_outer_position(position);
+        }
+    }
+    fn show_popup(&mut self, event_loop: &ActiveEventLoop, owner: &Window) {
+        if self.shell.menu.is_none() && self.shell.popup.is_none() {
+            return;
+        }
+        if self.popup_window.is_none() {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let Ok(handle) = owner.window_handle() else {
+                return;
+            };
+            let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+                return;
+            };
+            let attrs = Window::default_attributes()
+                .with_title("Silent · Меню")
+                .with_theme(Some(window_theme(self.browser.data.settings.theme)))
+                .with_owner_window(handle.hwnd.get() as _)
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_undecorated_shadow(true)
+                .with_visible(false)
+                .with_inner_size(LogicalSize::new(380., 520.));
+            let result = event_loop
+                .create_window(attrs)
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
+                .and_then(|window| {
+                    style_window(&window, self.browser.data.settings.theme);
+                    self.renderer.as_ref().ok_or("Основное окно ещё не готово.")?.for_popup(window.clone(), self.browser.data.settings.theme)
+                        .map(|renderer| (window, renderer))
+                        .map_err(|e| e.to_string())
+                });
+            match result {
+                Ok(popup) => {
+                    self.popup_window = Some(popup);
+                    self.popup_icons.share_worker(&self.shell.icons);
+                }
+                Err(error) => {
+                    self.browser.status = Some(error);
+                    self.set_menu(None);
+                    return;
+                }
+            }
+        }
+        self.position_popup(owner);
+        if let Some((window, renderer)) = &self.popup_window {
+            if matches!(self.shell.popup, Some(Popup::Find)) && window.is_visible() != Some(true) {
+                renderer
+                    .context
+                    .memory_mut(|m| m.request_focus(egui::Id::new("find-in-page")));
+            }
+            if window.is_visible() != Some(true) {
+                window.set_visible(true);
+                window.focus_window();
+            }
+            self.popup_due = Some(Instant::now());
+        }
+    }
+
+    fn request_window_command(&self, command: WindowCommand) {
+        let _ = self.events.send_event(Event::WindowCommand(command));
+    }
+
+    fn schedule_geometry(&mut self) {
+        self.geometry_dirty = true;
+        self.schedule_main_frame();
+    }
+
+    fn fullscreen(&mut self, window: &Window, on: bool) {
+        if window.fullscreen().is_some() == on {
+            return;
+        }
+        self.set_menu(None);
+        self.browser.suggestions = false;
+        if !on {
+            self.browser.exit_video();
+        }
+        window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+        self.schedule_geometry();
+    }
+    fn shortcut(&mut self, shortcut: Shortcut, window: &Window) {
+        match shortcut {
+            Shortcut::NewTab => {
+                if window.fullscreen().is_some() {
+                    self.request_window_command(WindowCommand::Fullscreen(false));
+                }
+                self.browser.add_tab();
+                self.set_menu(None);
+                self.shell.next_address_focus = true;
+            }
+            Shortcut::ReopenTab => self.browser.reopen_tab(window),
+            Shortcut::SelectNumber(index) => self.browser.select_number(index, window),
+            Shortcut::CloseTab => {
+                if window.fullscreen().is_some() {
+                    self.request_window_command(WindowCommand::Fullscreen(false));
+                }
+                self.shell.begin_close(self.browser.active_tab().id);
+            }
+            Shortcut::NextTab(back) => {
+                self.browser.cycle_tab(back, window);
+            }
+            Shortcut::Find => {
+                if self.browser.on_new_tab() {
+                    return;
+                }
+                self.set_menu(None);
+                self.shell.popup = Some(Popup::Find);
+            }
+            Shortcut::Address => {
+                if window.fullscreen().is_some() {
+                    self.request_window_command(WindowCommand::Fullscreen(false));
+                }
+                self.browser.focus_shell();
+                self.shell.next_address_focus = true;
+                self.set_menu(None);
+            }
+            Shortcut::Navigate(d) => self.browser.navigate(d, window),
+            Shortcut::Zoom(step) => self.browser.zoom_by(step),
+            Shortcut::Fullscreen => self.request_window_command(WindowCommand::ToggleFullscreen),
+            Shortcut::Escape => {
+                if window.fullscreen().is_some() {
+                    self.request_window_command(WindowCommand::Fullscreen(false));
+                }
+            }
+            Shortcut::Reload => self.browser.navigate(0, window),
+        }
+        self.schedule_main_frame();
+    }
+
+    fn handle_action(&mut self, action: Action, window: &Window, event_loop: &ActiveEventLoop) {
+        match action {
+            Action::Popup(popup, anchor) => {
+                self.shell.menu = None;
+                self.browser.suggestions = false;
+                self.browser.resize(window);
+                if anchor.is_some() {
+                    self.popup_anchor = anchor;
+                }
+                if let Popup::Edit(original) = &popup {
+                    let entry = original.as_ref().and_then(|u| {
+                        if u.is_empty() {
+                            Some(&self.browser.active_tab().page)
+                        } else {
+                            self.browser.data.bookmarks.iter().find(|e| e.url == *u)
+                        }
+                    });
+                    self.shell.edit_title = entry.map_or_else(String::new, |e| e.title.clone());
+                    self.shell.edit_url = entry.map_or_else(String::new, |e| e.url.clone());
+                    self.shell.edit_error = None;
+                }
+                self.shell.popup = Some(popup);
+            }
+            Action::TabCommand(id, command) => self.browser.tab_command(id, command, window),
+            Action::MoveTab(id, index) => self.browser.move_tab(id, index),
+            Action::MoveBookmark(from, to) => {
+                let items = &mut self.browser.data.bookmarks;
+                if let (Some(a), Some(b)) = (
+                    items.iter().position(|e| e.url == from),
+                    items.iter().position(|e| e.url == to),
+                ) {
+                    if a != b {
+                        let entry = items.remove(a);
+                        items.insert(b, entry);
+                        self.browser.mark_data_dirty();
+                    }
+                }
+            }
+            Action::BookmarkIconsOnly(url) => {
+                let compact = &mut self.browser.data.bookmark_icons_only;
+                if !compact.remove(&url) {
+                    compact.insert(url);
+                }
+                self.browser.save();
+            }
+            Action::RefreshBookmarkIcon(url) => {
+                self.shell.icons.refresh(&url);
+            }
+            Action::EditBookmark(original, title, url) => {
+                if let Some(url) = url::Url::parse(url.trim())
+                    .ok()
+                    .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+                {
+                    let url = url.to_string();
+                    if self
+                        .browser
+                        .data
+                        .bookmarks
+                        .iter()
+                        .any(|e| e.url == url && Some(&e.url) != original.as_ref())
+                    {
+                        self.shell.edit_error = Some("Этот адрес уже есть в закладках.".into());
+                    } else {
+                        let title = if title.trim().is_empty() {
+                            url.clone()
+                        } else {
+                            title.trim().into()
+                        };
+                        if let Some(e) = original.and_then(|u| {
+                            self.browser.data.bookmarks.iter_mut().find(|e| e.url == u)
+                        }) {
+                            e.title = title;
+                            if self.browser.data.bookmark_icons_only.remove(&e.url) {
+                                self.browser.data.bookmark_icons_only.insert(url.clone());
+                            }
+                            e.url = url;
+                        } else {
+                            self.browser.data.bookmarks.push(storage::Entry {
+                                title,
+                                url,
+                                firefox_toolbar: None,
+                            });
+                        }
+                        self.browser.save();
+                        self.set_menu(None);
+                    }
+                } else {
+                    self.shell.edit_error = Some("Введите адрес http:// или https://.".into());
+                }
+            }
+            Action::RestoreTabs => {
+                self.browser.data.settings.restore_tabs ^= true;
+                self.browser.save_settings();
+            }
+            Action::Reopen => self.browser.reopen_tab(window),
+            Action::Find(query, back) => self.browser.find(&query, back),
+            Action::ResetZoom => self.browser.zoom_by(0),
+            Action::AddTab => self.shortcut(Shortcut::NewTab, window),
+            Action::CloseTab(id) => self.shell.begin_close(id),
+            Action::FinishClose(id) => {
+                self.shell.forget_tab(id);
+                let last = self.browser.tabs.len() == 1 && self.browser.active_tab().id == id;
+                self.browser.close_tab(id, window);
+                if last {
+                    event_loop.exit();
+                }
+            }
+            Action::SelectTab(id) => self.browser.select_tab(id, window),
+            Action::Address(address) => {
+                self.browser.open_text(&address, window);
+                self.set_menu(None);
+            }
+            Action::OpenBackground(url) => self.browser.open_background(url, window),
+            Action::Open(url) => {
+                self.browser.open_url(url, window);
+                self.set_menu(None);
+            }
+            Action::Navigate(direction) => self.browser.navigate(direction, window),
+            Action::Home => self.browser.home(),
+            Action::Sleep => {
+                self.browser.sleep_background(false);
+            }
+            Action::Minimize => self.request_window_command(WindowCommand::Minimize),
+            Action::Maximize => self.request_window_command(WindowCommand::ToggleMaximized),
+            Action::CloseWindow => event_loop.exit(),
+            Action::Drag => {
+                let _ = window.drag_window();
+            }
+            Action::Suggest(on) => {
+                self.browser.suggestions = on;
+                self.browser.resize(window);
+            }
+            Action::HideDownload => {
+                self.browser.download = None;
+                self.browser.resize(window);
+            }
+            Action::RevealDownload => {
+                if let Some((_, path, Some(true))) = &self.browser.download {
+                    use std::os::windows::process::CommandExt;
+                    let _ = std::process::Command::new("explorer.exe")
+                        .raw_arg(format!("/select,\"{}\"", path.display()))
+                        .spawn();
+                }
+            }
+            Action::Bookmark => self.browser.toggle_bookmark(),
+            Action::RemoveBookmark(url) => {
+                self.browser.data.bookmarks.retain(|entry| entry.url != url);
+                self.browser.data.bookmark_icons_only.remove(&url);
+                self.browser.save();
+            }
+            Action::RemoveVisit(index) => {
+                if index < self.browser.data.history.len() {
+                    self.browser.data.history.remove(index);
+                    self.browser.save();
+                }
+            }
+            Action::PasswordToggle => {
+                self.shell.password_status = self.browser.toggle_passwords().err();
+            }
+            Action::PasswordManager => {
+                self.set_menu(Some(Menu::Passwords));
+                self.refresh_vault();
+            }
+            Action::SaveLogin(draft) => {
+                self.add_login(draft);
+            }
+            Action::ImportLogins => {
+                self.shell.vault_importing = true;
+                self.browser.pick_password_csv();
+            }
+            Action::RemoveLogin(id) => {
+                match vault::Vault::open().and_then(|vault| vault.delete(id)) {
+                    Ok(()) => {
+                        self.shell.hide_password();
+                        self.refresh_vault();
+                        self.shell.vault_message = Some("Запись удалена.".into());
+                    }
+                    Err(e) => self.shell.vault_message = Some(e.to_string()),
+                }
+            }
+            Action::RevealLogin(id) => {
+                self.shell.hide_password();
+                match vault::Vault::open().and_then(|vault| vault.password(id)) {
+                    Ok(secret) => self.shell.visible_login = Some((id, secret)),
+                    Err(e) => self.shell.vault_message = Some(e.to_string()),
+                }
+            }
+            Action::CopyLogin(id) => {
+                match vault::Vault::open().and_then(|vault| vault.password(id)) {
+                    Ok(secret) => {
+                        if let Some(renderer) = &self.renderer {
+                            renderer.context.copy_text(secret);
+                            self.shell.copied_login = Some(id);
+                            self.shell.vault_message = Some("Скопировано".into());
+                        }
+                    }
+                    Err(e) => self.shell.vault_message = Some(e.to_string()),
+                }
+            }
+            Action::ClearPasswords => {
+                if let Err(e) = vault::Vault::open().and_then(|vault| vault.clear()) {
+                    self.shell.password_status = Some(format!("Не удалось очистить хранилище Silent: {e}"));
+                    return;
+                }
+                self.shell.logins.clear();
+                self.shell.clear_pending = true;
+                if let Err(e) = self.browser.clear_passwords(window) {
+                    self.browser.finish_password_clear();
+                    self.shell.password_status = Some(format!("Хранилище Silent очищено. Ошибка WebView2: {e}"));
+                    self.shell.clear_pending = false;
+                }
+            }
+            Action::AdBlock => self.browser.toggle_adblock(window),
+            Action::SetMenu(menu) => self.set_menu(menu),
+            Action::SearchEngine(engine) => {
+                self.browser.data.settings.search = engine;
+                self.browser.save_settings();
+            }
+            Action::Theme(theme) => {
+                self.browser.data.settings.theme = theme;
+                self.browser.save_settings();
+                self.browser.apply_webview_theme();
+                apply_window_theme(window, theme);
+                if let Some(renderer) = &self.renderer {
+                    Shell::install_style(&renderer.context, theme);
+                }
+                if let Some((popup, renderer)) = &self.popup_window {
+                    apply_window_theme(popup, theme);
+                    Shell::install_style(&renderer.context, theme);
+                }
+                self.schedule_main_frame();
+                self.popup_due = Some(Instant::now());
+            }
+            Action::ClearHistory(enabled) => {
+                self.browser.data.settings.clear_history_on_exit = enabled;
+                self.browser.save_settings();
+            }
+            Action::BookmarkSource(source) => {
+                self.browser.data.settings.bookmark_source = source;
+                self.browser.save_settings();
+            }
+            Action::AutoSync(source) => {
+                self.browser.data.settings.toggle_auto_sync(source);
+                self.browser.save_settings();
+            }
+            Action::BookmarksBar => {
+                self.browser.data.settings.bookmarks_bar ^= true;
+                self.browser.resize(window);
+                self.browser.save_settings();
+            }
+            Action::Sync => {
+                let source = self.shell.sources.as_ref().and_then(|found| {
+                    bookmarks::Source::select(found, self.browser.data.settings.bookmark_source)
+                });
+                self.start_bookmarks(bookmarks::Job::Sync(source));
+            }
+            Action::Import => self.start_bookmarks(bookmarks::Job::Import),
+            Action::Export => {
+                self.start_bookmarks(bookmarks::Job::Export(self.browser.data.bookmarks.clone()))
+            }
+        }
+    }
+    fn refresh_vault(&mut self) {
+        match vault::Vault::open().and_then(|vault| vault.list()) {
+            Ok(logins) => self.shell.logins = logins,
+            Err(e) => self.shell.vault_message = Some(e.to_string()),
+        }
+    }
+
+    fn add_login(&mut self, draft: vault::Draft) {
+        match vault::Vault::open().and_then(|mut vault| vault.add(vec![draft])) {
+            Ok((added, invalid)) => {
+                self.shell.vault_message = Some(if invalid > 0 {
+                    "Укажите адрес HTTP(S) и непустой пароль.".into()
+                } else if added == 0 {
+                    "Запись для этого сайта и логина уже существует.".into()
+                } else {
+                    self.shell.reset_login_form();
+                    "Запись добавлена.".into()
+                });
+                if self.shell.menu == Some(Menu::Passwords) {
+                    self.refresh_vault();
+                }
+            }
+            Err(e) => self.shell.vault_message = Some(e.to_string()),
+        }
+    }
+
+    fn start_bookmarks(&mut self, job: bookmarks::Job) {
+        if !self.shell.busy {
+            self.shell.busy = true;
+            self.browser.bookmark_job(job);
+        }
+    }
+}
+
+impl ApplicationHandler<Event> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let icon = image::load_from_memory_with_format(
+            include_bytes!("../assets/silent-64.png"),
+            image::ImageFormat::Png,
+        )
+        .expect("embedded Silent PNG")
+        .into_rgba8();
+        let (width, height) = icon.dimensions();
+        let icon = winit::window::Icon::from_rgba(icon.into_raw(), width, height)
+            .expect("embedded Silent window icon");
+        let attributes = Window::default_attributes()
+            .with_title("Silent")
+            .with_window_icon(Some(icon.clone()))
+            .with_taskbar_icon(Some(icon))
+            .with_no_redirection_bitmap(true)
+            .with_decorations(false)
+            .with_undecorated_shadow(true)
+            .with_theme(Some(window_theme(self.browser.data.settings.theme)))
+            .with_inner_size(LogicalSize::new(1120, 720))
+            .with_min_inner_size(LogicalSize::new(800, 440));
+        let result = (|| -> Result<_, Box<dyn Error>> {
+            let window = Arc::new(event_loop.create_window(attributes)?);
+            style_window(&window, self.browser.data.settings.theme);
+            let renderer = Renderer::new(window.clone(), self.browser.data.settings.theme)?;
+            Ok((window, renderer))
+        })();
+        match result {
+            Ok((window, renderer)) => {
+                self.start_bookmarks(bookmarks::Job::Startup(
+                    self.browser.data.settings.clone(),
+                ));
+                self.schedule_main_frame();
+                if let Some(url) = std::env::args_os()
+                    .nth(1)
+                    .and_then(|v| v.into_string().ok())
+                    .and_then(|v| url::Url::parse(&v).ok())
+                    .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+                {
+                    self.browser.open_url(url.into(), &window);
+                } else {
+                    self.browser.restore_session(&window);
+                }
+                self.window = Some(window);
+                self.prewarm_at = Some(Instant::now() + Duration::from_millis(350));
+                self.renderer = Some(renderer);
+                self.browser.start_memory_sampler();
+            }
+            Err(error) => {
+                show_startup_error(&error.to_string());
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        match event {
+            Event::WindowCommand(command) => {
+                match command {
+                    WindowCommand::Minimize => window.set_minimized(true),
+                    WindowCommand::ToggleMaximized => {
+                        window.set_maximized(!window.is_maximized());
+                        self.schedule_geometry();
+                    }
+                    WindowCommand::ToggleFullscreen => {
+                        self.fullscreen(&window, window.fullscreen().is_none());
+                    }
+                    WindowCommand::Fullscreen(on) => self.fullscreen(&window, on),
+                }
+                return;
+            }
+            Event::SuspendFinished(id, generation, since, success) => self.browser.suspend_finished(id, generation, since, success),
+            Event::Location(id, generation, url) => {
+                self.browser.update_location(id, generation, url)
+            }
+            Event::WebMessage(id, generation, page, command) => {
+                use browser::WebCommand;
+                if !self.browser.is_active_view(id, generation)
+                    || self.browser.favicon_host(id, generation, &page).is_none()
+                {
+                    return;
+                }
+                match command {
+                    WebCommand::Back => self.browser.navigate(-1, &window),
+                    WebCommand::Forward => self.browser.navigate(1, &window),
+                    WebCommand::Open(url) if self.shell.menu.is_none() => {
+                        self.browser.open_background(url, &window)
+                    }
+                    WebCommand::Open(_) => {}
+                    WebCommand::Shortcut(key) => {
+                        self.shortcut(key, &window);
+                        if matches!(key, Shortcut::Find) {
+                            self.show_popup(event_loop, &window);
+                        }
+                    }
+                }
+            }
+            Event::Title(id, generation, title) => self.browser.update_title(id, generation, title),
+            Event::Popup(id, generation, url) => {
+                if self.browser.is_active_view(id, generation) && self.shell.menu.is_none() {
+                    self.browser.open_background(url, &window);
+                }
+            }
+            Event::Load(id, generation, on) => self.browser.mark_load(id, generation, on),
+            Event::WebKey(id, generation, key) => {
+                if self.browser.is_active_view(id, generation) {
+                    self.shortcut(key, &window);
+                    if matches!(key, Shortcut::Find) {
+                        self.show_popup(event_loop, &window);
+                    }
+                }
+            }
+            Event::Video(id, generation, on) => {
+                if self.browser.is_active_view(id, generation) {
+                    self.request_window_command(WindowCommand::Fullscreen(on));
+                }
+            }
+            Event::Download(url, path) => {
+                self.browser.download = Some((url, path, None));
+                self.browser.resize(&window);
+            }
+            Event::DownloadEnd(url, path, ok) => {
+                if let Some((source, dest, status)) = &mut self.browser.download {
+                    if *source == url && path.as_ref().is_none_or(|p| p == dest) {
+                        *status = Some(ok);
+                    }
+                }
+            }
+            Event::LoginsImported(result) => {
+                self.shell.vault_importing = false;
+                match result {
+                    Ok(Some((added, invalid))) => {
+                        if self.shell.menu == Some(Menu::Passwords) {
+                            self.refresh_vault();
+                        }
+                        self.shell.vault_message =
+                            Some(format!("Импортировано: {added}. Некорректных записей: {invalid}."));
+                    }
+                    Ok(None) => self.shell.vault_message = None,
+                    Err(error) => self.shell.vault_message = Some(error),
+                }
+            }
+            Event::PasswordsCleared(result) => {
+                self.browser.finish_password_clear();
+                self.shell.clear_pending = false;
+                self.shell.password_status = Some(
+                    match result {
+                        Ok(()) => "Сохранённые пароли удалены.".into(),
+                        Err(e) => format!("Хранилище Silent очищено. Ошибка WebView2: {e}"),
+                    },
+                );
+            }
+            Event::StorageError(error) => {
+                self.shell.feedback = Some(error.clone());
+                self.browser.status = Some(error);
+            }
+            Event::Maintenance(ram_changed) => {
+                self.browser.sleep_background(true);
+                self.browser.flush_history();
+                if self.browser.needs_prewarm()
+                    && self.prewarm_at.is_none()
+                    && window.is_minimized() != Some(true)
+                {
+                    self.prewarm_at = Some(Instant::now() + Duration::from_millis(180));
+                }
+                if !self.browser.on_new_tab() || !ram_changed {
+                    return;
+                }
+            }
+            Event::PageIcon {
+                tab,
+                generation,
+                page,
+                bytes,
+                from_dom,
+            } => {
+                if let Some(host) = self.browser.favicon_host(tab, generation, &page) {
+                    self.shell.icons.capture(host, bytes, from_dom);
+                }
+                return;
+            }
+            Event::Favicon(host, image) => {
+                if self.popup_window.is_some() {
+                    self.popup_icons.receive(host.clone(), image.clone());
+                }
+                self.shell.icons.receive(host, image);
+            }
+            Event::Bookmarks(outcome) => {
+                if let Some(found) = outcome.profiles {
+                    self.shell.sources = Some(found);
+                }
+                if !outcome.detect_only {
+                    self.shell.busy = false;
+                }
+                match outcome.result {
+                    Ok(bookmarks::Change::Entries(entries)) => {
+                        let mut updated = self.browser.data.bookmarks.clone();
+                        let count = bookmarks::merge(&mut updated, entries);
+                        std::mem::swap(&mut self.browser.data.bookmarks, &mut updated);
+                        if self.browser.save() {
+                            if let Some(source) = outcome.source {
+                                self.shell.synced = Some((source, count));
+                                self.shell.feedback = None;
+                            } else {
+                                self.shell.feedback = Some(format!("Добавлено закладок: {count}"));
+                            }
+                        } else {
+                            self.browser.data.bookmarks = updated;
+                            self.shell.feedback = Some("Не удалось сохранить закладки.".into());
+                        }
+                    }
+                    Ok(bookmarks::Change::Message(msg)) => self.shell.feedback = msg,
+                    Ok(bookmarks::Change::Detected) => {}
+                    Err(e) => self.shell.feedback = Some(e),
+                }
+            }
+        }
+        if self.popup_window.as_ref().is_some_and(|(w, _)| w.is_visible() == Some(true)) {
+            self.popup_due = Some(Instant::now());
+        }
+        self.schedule_main_frame();
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self
+            .popup_window
+            .as_ref()
+            .is_some_and(|(w, _)| w.id() == id)
+        {
+            if matches!(
+                event,
+                WindowEvent::Focused(false) | WindowEvent::CloseRequested
+            ) {
+                self.set_menu(None);
+                self.schedule_main_frame();
+                return;
+            }
+            let (popup, renderer) = self.popup_window.as_mut().unwrap();
+            if popup.is_visible() != Some(true) {
+                return;
+            }
+            let repaint = renderer.input.on_window_event(popup, &event).repaint;
+            match event {
+                WindowEvent::Resized(size) if size.width == 0 || size.height == 0 => return,
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::RedrawRequested => self.popup_due = Some(Instant::now()),
+                _ if repaint => self.popup_due = Some(Instant::now()),
+                _ => {}
+            }
+            return;
+        }
+        let Some(window) = self.window.clone().filter(|window| window.id() == id) else {
+            return;
+        };
+        if let WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button,
+            ..
+        } = &event
+        {
+            let direction = match button {
+                MouseButton::Back => -1,
+                MouseButton::Forward => 1,
+                _ => 0,
+            };
+            if direction != 0 {
+                self.browser.navigate(direction, &window);
+                self.schedule_main_frame();
+                return;
+            }
+        }
+        if let WindowEvent::MouseWheel { delta, .. } = &event {
+            if self.modifiers.control_key() {
+                let y = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => f64::from(*y),
+                    winit::event::MouseScrollDelta::PixelDelta(position) => position.y,
+                };
+                if y != 0. {
+                    self.shortcut(Shortcut::Zoom(if y > 0. { 1 } else { -1 }), &window);
+                }
+                return;
+            }
+        }
+        if matches!(event, WindowEvent::Focused(false)) {
+            self.shell.cancel_drags();
+            self.schedule_main_frame();
+        }
+        if let WindowEvent::ModifiersChanged(modifiers) = &event {
+            self.modifiers = modifiers.state();
+        }
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event {
+            if key.state == ElementState::Pressed {
+                let vk = match key.physical_key {
+                    PhysicalKey::Code(KeyCode::KeyT) => 0x54,
+                    PhysicalKey::Code(KeyCode::Digit1) => 0x31,
+                    PhysicalKey::Code(KeyCode::Digit2) => 0x32,
+                    PhysicalKey::Code(KeyCode::Digit3) => 0x33,
+                    PhysicalKey::Code(KeyCode::Digit4) => 0x34,
+                    PhysicalKey::Code(KeyCode::Digit5) => 0x35,
+                    PhysicalKey::Code(KeyCode::Digit6) => 0x36,
+                    PhysicalKey::Code(KeyCode::Digit7) => 0x37,
+                    PhysicalKey::Code(KeyCode::Digit8) => 0x38,
+                    PhysicalKey::Code(KeyCode::Digit9) => 0x39,
+                    PhysicalKey::Code(KeyCode::KeyW) => 0x57,
+                    PhysicalKey::Code(KeyCode::Tab) => 0x09,
+                    PhysicalKey::Code(KeyCode::KeyF) => 0x46,
+                    PhysicalKey::Code(KeyCode::KeyL) => 0x4C,
+                    PhysicalKey::Code(KeyCode::F11) => 0x7a,
+                    PhysicalKey::Code(KeyCode::Escape) if window.fullscreen().is_some() => 0x1b,
+                    PhysicalKey::Code(KeyCode::KeyR) => 0x52,
+                    PhysicalKey::Code(KeyCode::ArrowLeft) => 0x25,
+                    PhysicalKey::Code(KeyCode::ArrowRight) => 0x27,
+                    PhysicalKey::Code(KeyCode::Equal | KeyCode::NumpadAdd) => 0xbb,
+                    PhysicalKey::Code(KeyCode::Minus | KeyCode::NumpadSubtract) => 0xbd,
+                    PhysicalKey::Code(KeyCode::Digit0 | KeyCode::Numpad0) => 0x30,
+                    PhysicalKey::Code(KeyCode::F5) => 0x74,
+                    _ => 0,
+                };
+                if let Some(shortcut) = Shortcut::from_key(
+                    vk,
+                    self.modifiers.control_key(),
+                    self.modifiers.shift_key(),
+                    self.modifiers.alt_key(),
+                ) {
+                    if !key.repeat {
+                        self.shortcut(shortcut, &window);
+                        if matches!(shortcut, Shortcut::Find) {
+                            self.show_popup(event_loop, &window);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        let repaint = renderer.input.on_window_event(&window, &event).repaint;
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if size.width == 0 || size.height == 0 {
+                    return;
+                }
+                // WebView2 bounds belong to the resize event and must not wait for WM_PAINT.
+                self.browser.resize_to(&window, size);
+                self.schedule_geometry();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => self.schedule_geometry(),
+            WindowEvent::RedrawRequested => self.schedule_main_frame(),
+            WindowEvent::Moved(_) => {
+                renderer.update_refresh_rate(&window);
+                if self.shell.menu.is_some() || self.shell.popup.is_some() {
+                    self.schedule_geometry();
+                }
+            }
+            _ if repaint => self.schedule_main_frame(),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.popup_due.is_some_and(|due| due <= Instant::now()) {
+            self.popup_due = None;
+            self.redraw_popup(event_loop);
+        }
+        let now = Instant::now();
+        let redraw = self.next_frame.is_some_and(|due| due <= now);
+        if redraw {
+            self.next_frame = None;
+            if let Some(window) = self.window.clone() {
+                self.redraw_main(&window, event_loop);
+            }
+        }
+        if self.prewarm_at.is_some_and(|due| now >= due) {
+            self.prewarm_at = None;
+            if self
+                .next_frame
+                .is_some_and(|due| due <= now + Duration::from_millis(20))
+                || redraw
+            {
+                self.prewarm_at = Some(now + Duration::from_millis(150));
+            } else if let Some(window) = &self.window {
+                if window.is_minimized() != Some(true) {
+                    self.browser.prewarm(window);
+                }
+            }
+        }
+        let next = self
+            .next_frame
+            .into_iter()
+            .chain(self.popup_due)
+            .chain(self.prewarm_at)
+            .min();
+        event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.browser.finish();
+    }
+}
+
+mod renderer;
+use renderer::Renderer;
+
+fn monitor_frame_seconds(window: &Window) -> f32 {
+    let millihertz = window
+        .current_monitor()
+        .and_then(|monitor| monitor.refresh_rate_millihertz());
+    1000. / millihertz.filter(|rate| *rate > 0).unwrap_or(60_000) as f32
+}
+
+fn window_theme(theme: storage::Theme) -> Theme {
+    match theme {
+        storage::Theme::Dark => Theme::Dark,
+        storage::Theme::Light => Theme::Light,
+    }
+}
+
+fn window_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
+}
+
+fn style_window(window: &Window, theme: storage::Theme) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+    if let Some(hwnd) = window_hwnd(window) {
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                std::ptr::from_ref(&DWMWCP_ROUND).cast(),
+                std::mem::size_of_val(&DWMWCP_ROUND) as u32,
+            );
+        }
+    }
+    apply_window_theme(window, theme);
+}
+
+fn apply_window_theme(window: &Window, theme: storage::Theme) {
+    use windows::Win32::{
+        Foundation::BOOL,
+        Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE},
+    };
+    window.set_theme(Some(window_theme(theme)));
+    if let Some(hwnd) = window_hwnd(window) {
+        let dark = theme == storage::Theme::Dark;
+        let immersive = BOOL::from(dark);
+        let border = if dark { 0x00262222_u32 } else { 0x00D2D2D2_u32 };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                std::ptr::from_ref(&immersive).cast(),
+                std::mem::size_of_val(&immersive) as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                std::ptr::from_ref(&border).cast(),
+                std::mem::size_of_val(&border) as u32,
+            );
+        }
+    }
+}
+
+fn show_startup_error(message: &str) {
+    use windows::{
+        core::PCWSTR,
+        Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK},
+    };
+    let title: Vec<u16> = "Silent".encode_utf16().chain(Some(0)).collect();
+    let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
