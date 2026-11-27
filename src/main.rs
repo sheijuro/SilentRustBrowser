@@ -753,16 +753,7 @@ impl ApplicationHandler<Event> for App {
                 match command {
                     WebCommand::Back => self.browser.navigate(-1, &window),
                     WebCommand::Forward => self.browser.navigate(1, &window),
-                    WebCommand::Open(url) if self.shell.menu.is_none() => {
-                        self.browser.open_background(url, &window)
-                    }
-                    WebCommand::Open(_) => {}
-                    WebCommand::Shortcut(key) => {
-                        self.shortcut(key, &window);
-                        if matches!(key, Shortcut::Find) {
-                            self.show_popup(event_loop, &window);
-                        }
-                    }
+                    WebCommand::Zoom(step) => self.browser.zoom_by(step),
                 }
             }
             Event::Title(id, generation, title) => self.browser.update_title(id, generation, title),

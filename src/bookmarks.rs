@@ -96,7 +96,7 @@ impl Job {
                 }
             }
             Self::Import => match dialog().pick_file() {
-                Some(path) => fs::read_to_string(path)
+                Some(path) => read_bookmarks_html(&path)
                     .map(|s| Change::Entries(import_html(&s)))
                     .map_err(|e| e.to_string()),
                 None => Ok(Change::Message(None)),
@@ -263,6 +263,7 @@ fn chromium(path: &Path) -> Result<Vec<Entry>, String> {
 }
 
 fn key(url: &str) -> Option<String> {
+    if !crate::browser::is_web_url(url.trim()) { return None; }
     url::Url::parse(url.trim())
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
@@ -294,6 +295,17 @@ pub fn merge(existing: &mut Vec<Entry>, incoming: Vec<Entry>) -> usize {
     }
     existing.len() - initial
 }
+fn read_bookmarks_html(path: &Path) -> std::io::Result<String> {
+    use std::io::{self, Read};
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut text = String::new();
+    fs::File::open(path)?.take(LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "HTML закладок превышает 8 МБ"));
+    }
+    Ok(text)
+}
+
 fn import_html(text: &str) -> Vec<Entry> {
     let doc = Html::parse_document(text);
     doc.select(&Selector::parse("a[href]").unwrap())

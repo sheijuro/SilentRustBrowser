@@ -111,8 +111,8 @@ pub enum Event {
 pub enum WebCommand {
     Back,
     Forward,
-    Open(String),
-    Shortcut(Shortcut),
+
+    Zoom(i8),
 }
 
 const PREWARM_TAB: u64 = u64::MAX;
@@ -1200,9 +1200,9 @@ fn build_view(
         .with_browser_accelerator_keys(false)
         .with_additional_browser_args("--disable-features=msWebOOUI,msPdfOOUI".to_string())
         .with_navigation_handler(|url| allowed_navigation(&url))
-        .with_initialization_script_for_main_only(&mouse_script, false)
-        .with_initialization_script_for_main_only(&script, false)
-        .with_initialization_script_for_main_only(&icon_script, false)
+        .with_initialization_script_for_main_only(&mouse_script, true)
+        .with_initialization_script_for_main_only(&script, true)
+        .with_initialization_script_for_main_only(&icon_script, true)
         .with_on_page_load_handler(move |state, url| {
             if !is_web_url(&url) {
                 return;
@@ -1299,12 +1299,6 @@ fn build_view(
                 let _ = mouse.send_event(Event::WebMessage(id, generation, page, command));
             }
         })
-        .with_new_window_req_handler(move |url| {
-            if is_web_url(&url) {
-                let _ = popups.send_event(Event::Popup(id, generation, url));
-            }
-            false
-        })
         .with_document_title_changed_handler(move |title| {
             let _ = titles.send_event(Event::Title(id, generation, title));
         });
@@ -1332,6 +1326,24 @@ fn build_view(
                 B: 0,
             })?;
         let core = controller.CoreWebView2()?;
+        core.add_NewWindowRequested(
+            &webview2_com::NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                args.SetHandled(true)?;
+                let mut gesture = Default::default();
+                args.IsUserInitiated(&mut gesture)?;
+                if gesture.as_bool() {
+                    let mut uri = windows::core::PWSTR::null();
+                    args.Uri(&mut uri)?;
+                    let url = webview2_com::CoTaskMemPWSTR::from(uri).to_string();
+                    if is_web_url(&url) {
+                        let _ = popups.send_event(Event::Popup(id, generation, url));
+                    }
+                }
+                Ok(())
+            })),
+            &mut Default::default(),
+        )?;
         let filter_frame =
             webview2_com::NavigationStartingEventHandler::create(Box::new(|_, args| {
                 if let Some(args) = args {
@@ -1440,20 +1452,8 @@ fn parse_web_command(payload: &str) -> Option<WebCommand> {
     Some(match payload {
         "mouse:back" => WebCommand::Back,
         "mouse:forward" => WebCommand::Forward,
-        "zoom_in" => WebCommand::Shortcut(Shortcut::Zoom(1)),
-        "zoom_out" => WebCommand::Shortcut(Shortcut::Zoom(-1)),
-        message if message.starts_with("mouse:middle:") => {
-            let url = message.strip_prefix("mouse:middle:")?;
-            if !is_web_url(url) {
-                return None;
-            }
-            WebCommand::Open(url.to_owned())
-        }
-        message if message.len() <= 64 => {
-            let (key, ctrl, shift, alt) =
-                serde_json::from_str::<(u32, bool, bool, bool)>(message).ok()?;
-            WebCommand::Shortcut(Shortcut::from_key(key, ctrl, shift, alt)?)
-        }
+        "zoom_in" => WebCommand::Zoom(1),
+        "zoom_out" => WebCommand::Zoom(-1),
         _ => return None,
     })
 }
@@ -1548,8 +1548,8 @@ fn physical_content_bounds(size: PhysicalSize<u32>, scale: f64, height: f32) -> 
         size: PhysicalSize::new(size.width.max(1), size.height.saturating_sub(top).max(1)).into(),
     }
 }
-fn is_web_url(input: &str) -> bool {
-    Url::parse(input).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+pub(crate) fn is_web_url(input: &str) -> bool {
+    input.len() <= 16 * 1024 && Url::parse(input).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host() && url.username().is_empty() && url.password().is_none())
 }
 
 fn display_host(input: &str) -> String {
@@ -1666,6 +1666,8 @@ mod navigation_tests {
         }
         assert!(parse_web_command("mouse:middle:file:///C:/Windows").is_none());
         assert!(parse_web_command("unknown").is_none());
+        assert!(parse_web_command("[122,false,false,false]").is_none());
+        assert!(!is_web_url("https://user:secret@example.org/"));
         assert!(matches!(
             parse_web_command("mouse:back"),
             Some(WebCommand::Back)

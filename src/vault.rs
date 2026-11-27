@@ -142,9 +142,24 @@ fn read_csv(path: &Path) -> std::result::Result<Vec<Draft>, String> {
     if bytes.len() as u64 > LIMIT {
         return Err("Файл CSV превышает 4 МБ.".into());
     }
-    csv::Reader::from_reader(bytes.as_slice()).deserialize().collect::<csv::Result<_>>()
-        // The parser error can include field values. Do not surface credentials.
-        .map_err(|_| "Некорректный CSV. Ожидаются заголовки url, username и password.".into())
+    let invalid = "Некорректный CSV. Ожидаются заголовки url, username и password.";
+    let mut reader = csv::Reader::from_reader(bytes.as_slice());
+    let headers = reader.headers().map_err(|_| invalid)?;
+    for field in ["url", "username", "password"] {
+        if headers.iter().filter(|name| *name == field).count() != 1 {
+            return Err(invalid.into());
+        }
+    }
+    let mut drafts = Vec::new();
+    for row in reader.deserialize::<Draft>() {
+        let entry = row.map_err(|_| invalid)?;
+        if drafts.len() == 10_000 || entry.site.len() > 16384
+            || entry.username.len() > 4096 || entry.password.len() > 16384 {
+            return Err("Превышен лимит CSV на число записей или длину поля.".into());
+        }
+        drafts.push(entry);
+    }
+    Ok(drafts)
 }
 
 struct DpapiOutput(CRYPT_INTEGER_BLOB);
@@ -189,6 +204,18 @@ fn crypt(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rejects_ambiguous_csv_headers_and_oversized_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.csv");
+        for data in [
+            "url,password,password\n".to_owned(),
+            format!("url,username,password\nhttps://example.org,u,{}", "x".repeat(16385)),
+        ] {
+            fs::write(&path, data).unwrap();
+            assert!(read_csv(&path).is_err());
+        }
+    }
     #[test]
     fn imports_quoted_csv_and_stores_only_encrypted_password() {
         let dir = tempfile::tempdir().unwrap();

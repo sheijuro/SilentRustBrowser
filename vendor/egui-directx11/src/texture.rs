@@ -81,7 +81,7 @@ impl TexturePool {
         if nx > old.width || ny > old.height || w > old.width - nx || h > old.height - ny {
             return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
         }
-        let pixels = Self::pixels(&image);
+        let pixels = Self::pixels(&image)?;
         let region = D3D11_BOX { left: nx as u32, top: ny as u32, front: 0,
             right: (nx + w) as u32, bottom: (ny + h) as u32, back: 1 };
         unsafe { ctx.UpdateSubresource(&old.tex, 0, Some(&region), pixels.as_ptr().cast(),
@@ -89,8 +89,13 @@ impl TexturePool {
         Ok(())
     }
 
-    fn pixels(data: &ImageData) -> Vec<Color32> {
-        match data {
+    fn pixels(data: &ImageData) -> Result<Vec<Color32>> {
+        let (width, height) = (data.width(), data.height());
+        let len = match data { ImageData::Color(c) => c.pixels.len(), ImageData::Font(f) => f.pixels.len() };
+        if width == 0 || height == 0 || width > 16384 || height > 16384 || width * height != len {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+        }
+        Ok(match data {
             ImageData::Color(c) => c.pixels.clone(),
             ImageData::Font(f) => f
                 .pixels
@@ -104,7 +109,7 @@ impl TexturePool {
                     )
                 })
                 .collect(),
-        }
+        })
     }
 
     fn create_texture(
@@ -113,7 +118,7 @@ impl TexturePool {
     ) -> Result<Texture> {
         let width = data.width();
 
-        let pixels = Self::pixels(&data);
+        let pixels = Self::pixels(&data)?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: data.width() as _,
             Height: data.height() as _,

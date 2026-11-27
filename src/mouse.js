@@ -14,13 +14,6 @@
             send("__PREFIX__" + (button === 3 ? "mouse:back" : "mouse:forward"));
             return;
         }
-        if (type !== "auxclick" || button !== 1) return;
-        const link = event.composedPath().find(node => node instanceof Element && node.matches("a[href]"));
-        const target = link instanceof HTMLAnchorElement ? link.href : "";
-        if (!/^https?:\/\//i.test(target)) return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        send("__PREFIX__mouse:middle:" + target);
     }
     for (const type of ["mousedown", "mouseup", "auxclick"]) {
         window.addEventListener(type, handle, {capture: true, passive: false});

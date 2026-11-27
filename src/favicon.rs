@@ -314,8 +314,9 @@ fn local_agent() -> ureq::Agent {
 
 fn local_icon(page: &url::Url, agent: &ureq::Agent) -> Option<DynamicImage> {
     let mut candidates = Vec::new();
+    let root = page.join("/").ok()?;
     // Some routers serve their login page, including its icon links, with 401 or 403.
-    let document_response = match agent.get(page.as_str()).call() {
+    let document_response = match agent.get(root.as_str()).call() {
         Ok(response) | Err(ureq::Error::Status(401 | 403, response)) => Some(response),
         Err(_) => None,
     };
@@ -338,7 +339,7 @@ fn local_icon(page: &url::Url, agent: &ureq::Agent) -> Option<DynamicImage> {
                                 .any(|part| part.eq_ignore_ascii_case("icon"))
                         })
                     })
-                    .filter_map(|link| page.join(link.attr("href")?).ok())
+                    .filter_map(|link| root.join(link.attr("href")?).ok())
                     .filter(|icon| {
                         icon.origin() == page.origin()
                             && icon.username().is_empty()

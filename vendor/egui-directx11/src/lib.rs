@@ -29,10 +29,6 @@ use texture::TexturePool;
 
 use std::mem;
 
-const fn zeroed<T>() -> T {
-    unsafe { mem::zeroed() }
-}
-
 use egui::{
     epaint::{textures::TexturesDelta, ClippedShape, Primitive, Vertex},
     ClippedPrimitive, Pos2, Rgba,
@@ -147,11 +143,11 @@ impl Renderer {
                 Some(&mut rasterizer_state),
             )?;
             device.CreateSamplerState(
-                &Self::SAMPLER_DESC,
+                &Self::sampler_desc(),
                 Some(&mut sampler_state),
             )?;
             device
-                .CreateBlendState(&Self::BLEND_DESC, Some(&mut blend_state))?;
+                .CreateBlendState(&Self::blend_desc(), Some(&mut blend_state))?;
         };
         Ok(Self {
             device: device.clone(),
@@ -397,17 +393,17 @@ impl Renderer {
         AntialiasedLineEnable: BOOL(0),
     };
 
-    const SAMPLER_DESC: D3D11_SAMPLER_DESC = D3D11_SAMPLER_DESC {
+    fn sampler_desc() -> D3D11_SAMPLER_DESC { D3D11_SAMPLER_DESC {
         Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
         AddressU: D3D11_TEXTURE_ADDRESS_BORDER,
         AddressV: D3D11_TEXTURE_ADDRESS_BORDER,
         AddressW: D3D11_TEXTURE_ADDRESS_BORDER,
         ComparisonFunc: D3D11_COMPARISON_ALWAYS,
         BorderColor: [1., 1., 1., 1.],
-        ..self::zeroed()
-    };
+        ..Default::default()
+    } }
 
-    const BLEND_DESC: D3D11_BLEND_DESC = D3D11_BLEND_DESC {
+    fn blend_desc() -> D3D11_BLEND_DESC { D3D11_BLEND_DESC {
         RenderTarget: [
             D3D11_RENDER_TARGET_BLEND_DESC {
                 BlendEnable: BOOL(1),
@@ -419,16 +415,16 @@ impl Renderer {
                 BlendOpAlpha: D3D11_BLEND_OP_ADD,
                 RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as _,
             },
-            self::zeroed(),
-            self::zeroed(),
-            self::zeroed(),
-            self::zeroed(),
-            self::zeroed(),
-            self::zeroed(),
-            self::zeroed(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
         ],
-        ..self::zeroed()
-    };
+        ..Default::default()
+    } }
 }
 
 impl Renderer {
@@ -482,7 +478,7 @@ impl Renderer {
         rtv: &ID3D11RenderTargetView,
     ) -> Result<(u32, u32)> {
         let tex = unsafe { rtv.GetResource() }?.cast::<ID3D11Texture2D>()?;
-        let mut desc = self::zeroed();
+        let mut desc = Default::default();
         unsafe { tex.GetDesc(&mut desc) };
         Ok((desc.Width, desc.Height))
     }
