@@ -4,7 +4,7 @@
   <p><strong>Быстрый минималистичный браузер для Windows. Больше места для сайта.</strong><br>
   Лёгкая оболочка без визуального шума и собственной телеметрии.</p>
   <p>
-    <img src="https://img.shields.io/badge/v1.0.0-242424" alt="v1.0.0">
+    <img src="https://img.shields.io/badge/v1.1.0-242424" alt="v1.1.0">
     <img src="https://img.shields.io/badge/Rust-242424?logo=rust" alt="Rust">
     <img src="https://img.shields.io/badge/WebView2-242424" alt="WebView2">
     <img src="https://img.shields.io/badge/Windows_10%2F11-x64-242424" alt="Windows 10/11 x64">
@@ -20,6 +20,12 @@
 | OLED-тема | Светлая тема |
 | :---: | :---: |
 | [![Новая вкладка Silent в OLED-теме](docs/dark.png)](docs/dark.png) | [![Новая вкладка Silent в светлой теме](docs/light.png)](docs/light.png) |
+
+## Что нового в v1.1.0
+
+- **Вкладку можно вынести в отдельное окно.** Потяните её вниз за пределы панели, удерживая левую кнопку мыши. Окно последует за курсором, а страница сохранит своё состояние. Все окна работают в одном процессе Silent.
+- **Вкладку можно вернуть на место.** Подведите её к панели другого окна и отпустите. Тонкий маркер между вкладками покажет место вставки даже при разном масштабе окон.
+- **Последнюю вкладку можно закрыть и продолжить работу.** В окне останется стартовый экран с поиском. Введите запрос, откройте закладку или нажмите «+», чтобы создать первую вкладку.
 
 ## Почему Silent?
 
@@ -60,7 +66,7 @@ rustup toolchain install stable-x86_64-pc-windows-msvc
 cargo +stable-x86_64-pc-windows-msvc check --locked
 cargo +stable-x86_64-pc-windows-msvc test --locked
 cargo +stable-x86_64-pc-windows-msvc build --release --locked
-iscc /DAppVersion=1.0.0 installer/SilentSetup.iss
+iscc /DAppVersion=1.1.0 installer/SilentSetup.iss
 ```
 
 Браузер появится в `target/release/silent.exe`, установщик — в `installer/SilentSetup.exe`.
