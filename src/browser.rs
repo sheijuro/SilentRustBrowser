@@ -81,6 +81,7 @@ impl Shortcut {
 }
 
 pub enum Event {
+    Transfer(winit::window::WindowId, u64, egui::Pos2, f32),
     Favicon(String, Option<egui::ColorImage>),
     PageIcon {
         tab: u64,
@@ -91,10 +92,10 @@ pub enum Event {
     },
     Maintenance(bool),
     SuspendFinished(u64, u64, Instant, bool),
-    WindowCommand(crate::WindowCommand),
+    WindowCommand(winit::window::WindowId, crate::WindowCommand),
     StorageError(String),
-    PasswordsCleared(Result<(), String>),
-    LoginsImported(Result<Option<(usize, usize)>, String>),
+    PasswordsCleared(winit::window::WindowId, Result<(), String>),
+    LoginsImported(winit::window::WindowId, Result<Option<(usize, usize)>, String>),
     Load(u64, u64, bool),
     Video(u64, u64, bool),
     WebKey(u64, u64, Shortcut),
@@ -105,7 +106,7 @@ pub enum Event {
     Popup(u64, u64, String),
     WebMessage(u64, u64, String, WebCommand),
 
-    Bookmarks(crate::bookmarks::Outcome),
+    Bookmarks(winit::window::WindowId, crate::bookmarks::Outcome),
 }
 
 pub enum WebCommand {
@@ -117,7 +118,7 @@ pub enum WebCommand {
 
 const PREWARM_TAB: u64 = u64::MAX;
 
-struct Live {
+pub(crate) struct Live {
     view: WebView,
     generation: u64,
     inactive_since: Option<Instant>,
@@ -143,6 +144,16 @@ pub struct Tab {
 }
 
 impl Tab {
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.live.as_ref().map(|live| live.generation)
+    }
+    pub(crate) fn reparent(&self, window: &Window) -> Result<(), Box<dyn Error>> {
+        if let Some(live) = &self.live {
+            let hwnd = crate::window_hwnd(window).ok_or("HWND unavailable")?;
+            live.view.reparent(hwnd.0 as isize)?;
+        }
+        Ok(())
+    }
     pub fn zoom_level(&self) -> f64 {
         self.zoom
     }
@@ -163,6 +174,8 @@ impl Tab {
 }
 
 pub struct Browser {
+    pub(crate) other_windows: bool,
+    empty_page: Tab,
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub data: Data,
@@ -180,7 +193,7 @@ pub struct Browser {
     history_dirty: bool,
 
     profile: Option<WebContext>,
-    spare_view: Option<Live>,
+    pub(crate) spare_view: Option<Live>,
     profile_dir: std::path::PathBuf,
     clearing_view: Option<WebView>,
     events: EventLoopProxy<Event>,
@@ -201,6 +214,8 @@ impl Browser {
             .join("Silent")
             .join("Profile");
         Self {
+            other_windows: false,
+            empty_page: Self::blank(u64::MAX - 1),
             tabs: vec![Self::blank(0)],
             active: 0,
             data,
@@ -250,15 +265,15 @@ impl Browser {
     }
 
     pub fn active_tab(&self) -> &Tab {
-        &self.tabs[self.active]
+        self.tabs.get(self.active).unwrap_or(&self.empty_page)
     }
 
     pub fn on_new_tab(&self) -> bool {
         self.active_tab().page.url == NEW_TAB
     }
 
-    fn mark_inactive(&mut self) {
-        if let Some(live) = &mut self.tabs[self.active].live {
+    pub(crate) fn mark_inactive(&mut self) {
+        if let Some(live) = self.tabs.get_mut(self.active).and_then(|tab| tab.live.as_mut()) {
             live.inactive_since = Some(Instant::now());
         }
     }
@@ -390,8 +405,7 @@ impl Browser {
         self.data.closed_tabs.drain(..excess);
         self.history_dirty = true;
         if self.tabs.is_empty() {
-            self.tabs.push(Self::blank(self.next_id));
-            self.next_id += 1;
+            self.spare_view = None;
             self.active = 0;
             self.status = None;
         } else if index < self.active {
@@ -431,9 +445,10 @@ impl Browser {
         }
     }
 
-    fn activate(&mut self, window: &Window) {
+    pub(crate) fn activate(&mut self, window: &Window) {
+        if self.tabs.is_empty() { return; }
         self.status = None;
-        if let Some(live) = &mut self.tabs[self.active].live {
+        if let Some(live) = self.tabs.get_mut(self.active).and_then(|tab| tab.live.as_mut()) {
             if live.suspend_pending || live.inactive_since.is_some() {
                 if let Ok(core) = unsafe { live.view.controller().CoreWebView2() }
                     .and_then(|core| core.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3>()) {
@@ -459,6 +474,7 @@ impl Browser {
 
     pub fn cycle_tab(&mut self, back: bool, window: &Window) {
         let len = self.tabs.len();
+        if len == 0 { return; }
         let next = (self.active + if back { len - 1 } else { 1 }) % len;
         self.select_tab(self.tabs[next].id, window);
     }
@@ -487,6 +503,7 @@ impl Browser {
             self.resize(window);
             return;
         }
+        if self.tabs.is_empty() { self.add_tab(); }
         self.tabs[self.active].pending_history = None;
         self.load_tab(self.active, url, window);
     }
@@ -581,7 +598,7 @@ impl Browser {
     }
 
     pub fn needs_prewarm(&self) -> bool {
-        self.spare_view.is_none()
+        !self.tabs.is_empty() && self.spare_view.is_none()
     }
 
     pub fn prewarm(&mut self, window: &Window) {
@@ -617,6 +634,7 @@ impl Browser {
     }
 
     pub fn navigate(&mut self, direction: i8, window: &Window) {
+        if self.tabs.is_empty() { return; }
         let tab = &mut self.tabs[self.active];
         if direction == 0 {
             if let Some(live) = &tab.live {
@@ -706,6 +724,7 @@ impl Browser {
         }
     }
     pub fn zoom_by(&mut self, step: i8) {
+        if self.tabs.is_empty() { return; }
         let tab = &mut self.tabs[self.active];
         if tab.live.is_none() {
             return;
@@ -719,6 +738,7 @@ impl Browser {
         tab.zoom_at = Instant::now();
     }
     pub fn advance_zoom(&mut self) -> bool {
+        if self.tabs.is_empty() { return false; }
         let tab = &mut self.tabs[self.active];
         if tab.zoom_from == tab.zoom {
             return false;
@@ -818,7 +838,7 @@ impl Browser {
         }
     }
     fn release_idle_profile(&mut self) {
-        if self.profile.is_some()
+        if !self.other_windows && self.profile.is_some()
             && self.spare_view.is_none()
             && self.clearing_view.is_none()
             && self.tabs.iter().all(|tab| tab.live.is_none())
@@ -829,6 +849,10 @@ impl Browser {
 
     pub fn toggle_adblock(&mut self, window: &Window) {
         self.data.settings.adblock = !self.data.settings.adblock;
+        self.refresh_adblock(window);
+        self.save_settings();
+    }
+    pub(crate) fn refresh_adblock(&mut self, window: &Window) {
         self.spare_view = None;
         for tab in &mut self.tabs {
             if tab.live.take().is_some() {
@@ -837,7 +861,6 @@ impl Browser {
         }
         self.release_idle_profile();
         self.activate(window);
-        self.save_settings();
     }
 
     pub fn toggle_bookmark(&mut self) {
@@ -874,9 +897,7 @@ impl Browser {
         }
         std::fs::create_dir_all(&self.profile_dir)
     }
-    pub fn toggle_passwords(&mut self) -> Result<(), String> {
-        let enabled = !self.data.settings.save_passwords;
-        let result = (|| {
+    pub(crate) fn apply_passwords(&self, enabled: bool) -> Result<(), String> {
             for live in self
                 .tabs
                 .iter()
@@ -885,6 +906,12 @@ impl Browser {
             {
                 apply_password_settings(&live.view, enabled).map_err(|e| e.to_string())?;
             }
+        Ok(())
+    }
+    pub fn toggle_passwords(&mut self) -> Result<(), String> {
+        let enabled = !self.data.settings.save_passwords;
+        let result = (|| {
+            self.apply_passwords(enabled)?;
             self.data.settings.save_passwords = enabled;
             if self.save_settings() {
                 Ok(())
@@ -906,6 +933,7 @@ impl Browser {
         result
     }
     pub fn clear_passwords(&mut self, window: &Window) -> Result<(), Box<dyn Error>> {
+        let owner = window.id();
         let view = if let Some(live) = self.tabs.iter().find_map(|t| t.live.as_ref()) {
             &live.view
         } else {
@@ -934,7 +962,7 @@ impl Browser {
                 COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE,
                 &webview2_com::ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
                     let _ = events
-                        .send_event(Event::PasswordsCleared(result.map_err(|e| e.to_string())));
+                        .send_event(Event::PasswordsCleared(owner, result.map_err(|e| e.to_string())));
                     Ok(())
                 })),
             )?;
@@ -952,17 +980,17 @@ impl Browser {
             })
     }
 
-    pub fn pick_password_csv(&self) {
+    pub fn pick_password_csv(&self, owner: winit::window::WindowId) {
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let _ = events.send_event(Event::LoginsImported(crate::vault::import_dialog()));
+            let _ = events.send_event(Event::LoginsImported(owner, crate::vault::import_dialog()));
         });
     }
 
-    pub fn bookmark_job(&self, job: crate::bookmarks::Job) {
+    pub fn bookmark_job(&self, owner: winit::window::WindowId, job: crate::bookmarks::Job) {
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let _ = events.send_event(Event::Bookmarks(job.run()));
+            let _ = events.send_event(Event::Bookmarks(owner, job.run()));
         });
     }
     pub fn finish(&mut self) {
@@ -1611,6 +1639,67 @@ mod navigation_tests {
         platform::windows::{EventLoopBuilderExtWindows, WindowAttributesExtWindows},
     };
 
+    #[test]
+    #[ignore = "requires the Windows desktop, DX11 and WebView2 Runtime"]
+    fn transfer_keeps_controller_and_empty_window_usable() {
+        struct Smoke(crate::App);
+        impl ApplicationHandler<Event> for Smoke {
+            fn resumed(&mut self, events: &ActiveEventLoop) {
+                let app = &mut self.0;
+                let (home, renderer) = app.make_window(events, None).unwrap();
+                app.primary = Some(home.id());
+                app.window = Some(home.clone());
+                app.renderer = Some(renderer);
+                app.browser.close_tab(0, &home);
+                assert!(app.browser.tabs.is_empty() && app.browser.on_new_tab());
+                app.browser.navigate(-1, &home);
+                app.browser.zoom_by(1);
+                assert!(!app.browser.advance_zoom());
+                app.redraw_main(&home, events);
+                app.browser.add_tab();
+                app.browser.add_tab();
+                let id = app.browser.active_tab().id;
+                let top = app.browser.content_top(&home);
+                let view = app.browser.build_empty_view(&home, id, top).unwrap();
+                let original = view.view.controller();
+                app.browser.tabs[1].live = Some(view);
+                app.transfer(events, &home, id, egui::pos2(240., 150.)).unwrap();
+                let second = app.window.clone().unwrap();
+                assert_ne!(home.id(), second.id());
+                assert_eq!(app.browser.active_tab().live.as_ref().unwrap().view.controller(), original);
+                let origin = home.inner_position().unwrap();
+                let dpi = second.scale_factor() as f32;
+                app.drag = Some(crate::WindowDrag {
+                    window: second.id(), tab: id, anchor_x: 125., last_position: None,
+                });
+                let x = origin.x + 20;
+                let y = origin.y + 8;
+                app.track_drag_at(events, x, y, true);
+                assert!(app.drag.is_some());
+                assert!(app.parked.iter().any(|w| w.shell.dock_marker.is_some()));
+                let moved = second.outer_position().unwrap();
+                assert!((moved.x - (x - (125. * dpi).round() as i32)).abs() <= 1);
+                app.track_drag_at(events, x, y, false);
+                assert!(app.drag.is_none());
+                assert_eq!(app.window.as_ref().unwrap().id(), home.id());
+                assert!(app.parked.is_empty());
+                assert_eq!(app.browser.tabs.len(), 2);
+                assert_eq!(app.browser.active_tab().live.as_ref().unwrap().view.controller(), original);
+                events.exit();
+            }
+            fn window_event(&mut self, _: &ActiveEventLoop, _: winit::window::WindowId, _: winit::event::WindowEvent) {}
+        }
+        let events = EventLoop::<Event>::with_user_event().with_any_thread(true).build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut browser = Browser::new(events.create_proxy());
+        browser.data = Default::default();
+        browser.storage = None;
+        browser.writer = None;
+        browser.profile_dir = dir.path().to_owned();
+        let mut smoke = Smoke(crate::App::new(browser, events.create_proxy()));
+        events.run_app(&mut smoke).unwrap();
+    }
+
     // This fixture renders the release screenshots with public sample bookmarks.
     #[test]
     #[ignore = "requires an interactive desktop for release screenshots"]
@@ -1858,6 +1947,7 @@ mod navigation_tests {
         browser.profile_dir = profile.path().join("Profile");
         let mut smoke = Smoke {
             app: App {
+                drag: None, parked: vec![], primary: None,
                 events: events.create_proxy(),
                 geometry_dirty: false,
                 browser,
@@ -1983,7 +2073,7 @@ mod navigation_tests {
                         self.browser.update_location(id, g, url);
                         self.settled = Instant::now() + Duration::from_millis(200);
                     }
-                    Event::PasswordsCleared(result) => {
+                    Event::PasswordsCleared(_, result) => {
                         result.unwrap();
                         self.browser.finish_password_clear();
                         self.cleared = true;

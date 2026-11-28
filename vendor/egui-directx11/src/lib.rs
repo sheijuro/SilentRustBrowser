@@ -395,11 +395,10 @@ impl Renderer {
 
     fn sampler_desc() -> D3D11_SAMPLER_DESC { D3D11_SAMPLER_DESC {
         Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-        AddressU: D3D11_TEXTURE_ADDRESS_BORDER,
-        AddressV: D3D11_TEXTURE_ADDRESS_BORDER,
-        AddressW: D3D11_TEXTURE_ADDRESS_BORDER,
+        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
         ComparisonFunc: D3D11_COMPARISON_ALWAYS,
-        BorderColor: [1., 1., 1., 1.],
         ..Default::default()
     } }
 

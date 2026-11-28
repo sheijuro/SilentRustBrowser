@@ -54,29 +54,22 @@ fn run() -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::<Event>::with_user_event().build()?;
     let browser = Browser::new(event_loop.create_proxy());
     browser.prepare_profile()?;
-    let mut shell = Shell::default();
-    shell.icons.connect(event_loop.create_proxy());
-    let mut app = App {
-        events: event_loop.create_proxy(),
-        geometry_dirty: false,
-        browser,
-        shell,
-        renderer: None,
-        window: None,
-        modifiers: ModifiersState::empty(),
-
-        next_frame: None,
-        prewarm_at: None,
-        popup_window: None,
-        popup_anchor: None,
-        popup_due: None,
-        popup_icons: Default::default(),
-    };
+    let mut app = App::new(browser, event_loop.create_proxy());
     event_loop.run_app(&mut app)?;
     Ok(())
 }
 
+struct WindowDrag {
+    window: WindowId,
+    tab: u64,
+    anchor_x: f64,
+    last_position: Option<(i32, i32, u64)>,
+}
+
 struct App {
+    drag: Option<WindowDrag>,
+    parked: Vec<WindowState>,
+    primary: Option<WindowId>,
     events: EventLoopProxy<Event>,
     geometry_dirty: bool,
     browser: Browser,
@@ -93,7 +86,277 @@ struct App {
     popup_icons: crate::favicon::Favicons,
 }
 
+#[derive(Default)]
+struct WindowState {
+    tabs: Vec<browser::Tab>,
+    active: usize,
+    suggestions: bool,
+    spare_view: Option<browser::Live>,
+    geometry_dirty: bool,
+    shell: Shell,
+    renderer: Option<Renderer>,
+    window: Option<Arc<Window>>,
+    modifiers: ModifiersState,
+    next_frame: Option<Instant>,
+    prewarm_at: Option<Instant>,
+    popup_window: Option<(Arc<Window>, Renderer)>,
+    popup_anchor: Option<egui::Pos2>,
+    popup_due: Option<Instant>,
+    popup_icons: crate::favicon::Favicons,
+
+}
+
+impl WindowState {
+    fn exchange(&mut self, app: &mut App) {
+        std::mem::swap(&mut self.geometry_dirty, &mut app.geometry_dirty);
+        std::mem::swap(&mut self.shell, &mut app.shell);
+        std::mem::swap(&mut self.renderer, &mut app.renderer);
+        std::mem::swap(&mut self.window, &mut app.window);
+        std::mem::swap(&mut self.modifiers, &mut app.modifiers);
+        std::mem::swap(&mut self.next_frame, &mut app.next_frame);
+        std::mem::swap(&mut self.prewarm_at, &mut app.prewarm_at);
+        std::mem::swap(&mut self.popup_window, &mut app.popup_window);
+        std::mem::swap(&mut self.popup_anchor, &mut app.popup_anchor);
+        std::mem::swap(&mut self.popup_due, &mut app.popup_due);
+        std::mem::swap(&mut self.popup_icons, &mut app.popup_icons);
+        std::mem::swap(&mut self.tabs, &mut app.browser.tabs);
+        std::mem::swap(&mut self.active, &mut app.browser.active);
+        std::mem::swap(&mut self.suggestions, &mut app.browser.suggestions);
+        std::mem::swap(&mut self.spare_view, &mut app.browser.spare_view);
+    }
+}
 impl App {
+    fn new(browser: Browser, events: EventLoopProxy<Event>) -> Self {
+        let mut shell = Shell::default();
+        shell.icons.connect(events.clone());
+        App {
+        drag: None, parked: Vec::new(), primary: None,
+        events: events.clone(),
+        geometry_dirty: false,
+        browser,
+        shell,
+        renderer: None,
+        window: None,
+        modifiers: ModifiersState::empty(),
+
+        next_frame: None,
+        prewarm_at: None,
+        popup_window: None,
+        popup_anchor: None,
+        popup_due: None,
+        popup_icons: Default::default(),
+    }
+    }
+
+    fn make_window(&self, event_loop: &ActiveEventLoop, position: Option<winit::dpi::PhysicalPosition<i32>>)
+        -> Result<(Arc<Window>, Renderer), Box<dyn Error>> {
+        let icon = image::load_from_memory_with_format(
+            include_bytes!("../assets/silent-64.png"),
+            image::ImageFormat::Png,
+        )
+        .expect("embedded Silent PNG")
+        .into_rgba8();
+        let (width, height) = icon.dimensions();
+        let icon = winit::window::Icon::from_rgba(icon.into_raw(), width, height)
+            .expect("embedded Silent window icon");
+        let attributes = Window::default_attributes()
+            .with_title("Silent")
+            .with_window_icon(Some(icon.clone()))
+            .with_taskbar_icon(Some(icon))
+            .with_no_redirection_bitmap(true)
+            .with_decorations(false)
+            .with_undecorated_shadow(true)
+            .with_theme(Some(window_theme(self.browser.data.settings.theme)))
+            .with_inner_size(LogicalSize::new(1120, 720))
+            .with_min_inner_size(LogicalSize::new(800, 440));
+        let attributes = if let Some(pos) = position { attributes.with_position(pos) } else { attributes };
+        let window = Arc::new(event_loop.create_window(attributes)?);
+        style_window(&window, self.browser.data.settings.theme);
+        let renderer = Renderer::new(window.clone(), self.browser.data.settings.theme)?;
+        Ok((window, renderer))
+    }
+
+    fn select_window(&mut self, id: WindowId) {
+        if self.window.as_ref().is_some_and(|w| w.id() == id) { return; }
+        if let Some(i) = self.parked.iter().position(|state| state.window.as_ref().is_some_and(|w| w.id() == id)
+            || state.popup_window.as_ref().is_some_and(|(w,_)| w.id() == id)) {
+            let mut state = self.parked.swap_remove(i);
+            state.exchange(self);
+            self.parked.push(state);
+        }
+    }
+
+    fn for_other_windows(&mut self, mut visit: impl FnMut(&mut App, &Window)) {
+        let Some(home) = self.window.as_ref().map(|w| w.id()) else { return };
+        let windows: Vec<_> = self.parked.iter().filter_map(|s| s.window.clone()).collect();
+        for window in windows {
+            self.select_window(window.id());
+            visit(self, &window);
+        }
+        self.select_window(home);
+    }
+
+    fn close_window(&mut self, events: &ActiveEventLoop) {
+        if let Some(mut state) = self.parked.pop() {
+            if self.window.as_ref().map(|w| w.id()) == self.primary {
+                self.primary = state.window.as_ref().map(|w| w.id());
+            }
+            state.exchange(self);
+            self.browser.other_windows = !self.parked.is_empty();
+        } else {
+            events.exit();
+        }
+    }
+
+    fn dock_target(&self, x: i32, y: i32, pinned: bool) -> Option<(Arc<Window>, usize)> {
+        self.parked.iter().find_map(|state| {
+            let w = state.window.as_ref()?;
+            if w.is_minimized() == Some(true) { return None }
+            let origin = w.inner_position().ok()?;
+            let ppp = state.renderer.as_ref()?.context.pixels_per_point();
+            let dx = (x-origin.x) as f32 / ppp;
+            let dy = (y-origin.y) as f32 / ppp;
+            (dx >= 0. && x < origin.x + w.inner_size().width as i32 && (0.0..36.).contains(&dy))
+                .then(|| (w.clone(), ui::tab_insert_index(&state.shell.tab_rects, dx, state.tabs.iter().take_while(|t| t.pinned).count(), pinned)))
+        })
+    }
+
+    fn track_drag(&mut self, events: &ActiveEventLoop) {
+        if self.drag.is_none() { return; }
+        use windows::Win32::{Foundation::POINT, UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+            WindowsAndMessaging::GetCursorPos,
+        }};
+        let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_ok() {
+            self.track_drag_at(events, point.x, point.y, down);
+        } else {
+            self.drag = None;
+            self.for_other_windows(|app, _| {
+                if app.shell.dock_marker.take().is_some() { app.schedule_main_frame(); }
+            });
+        }
+    }
+
+    fn track_drag_at(&mut self, events: &ActiveEventLoop, x: i32, y: i32, down: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
+        let Some(mut drag) = self.drag.take() else { return };
+        self.select_window(drag.window);
+        let Some(window) = self.window.clone().filter(|w| w.id() == drag.window) else { return };
+        let Some(tab) = self.browser.tabs.iter().find(|tab| tab.id == drag.tab) else { return };
+        let target = self.dock_target(x, y, tab.pinned);
+        for state in &mut self.parked {
+            let marker = target.as_ref().and_then(|(w, slot)| {
+                if !down || state.window.as_ref()?.id() != w.id() { return None; }
+                Some(*slot)
+            });
+            if state.shell.dock_marker != marker {
+                state.shell.dock_marker = marker;
+                state.next_frame = Some(Instant::now());
+            }
+        }
+        let scale = window.scale_factor();
+        if down {
+            let key = (x, y, scale.to_bits());
+            if drag.last_position != Some(key) {
+                if let Some(hwnd) = window_hwnd(&window) {
+                    let x = x - (drag.anchor_x * scale).round() as i32;
+                    let y = y - (17. * scale).round() as i32;
+                    if unsafe { SetWindowPos(hwnd, None, x, y, 0, 0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }.is_err() { return; }
+                }
+                drag.last_position = Some(key);
+            }
+            self.drag = Some(drag);
+        } else if target.is_some() {
+            if let Ok(origin) = window.inner_position() {
+                let pos = egui::pos2(((x-origin.x) as f64 / scale) as f32,
+                    ((y-origin.y) as f64 / scale) as f32);
+                if let Err(error) = self.transfer(events, &window, drag.tab, pos) {
+                    self.browser.status = Some(error.to_string());
+                }
+            }
+        }
+    }
+
+    fn transfer(&mut self, events: &ActiveEventLoop, source: &Window, id: u64, pointer: egui::Pos2)
+        -> Result<(), Box<dyn Error>> {
+        self.transfer_inner(events, source, id, pointer, true)
+    }
+
+    fn transfer_inner(&mut self, events: &ActiveEventLoop, source: &Window, id: u64,
+        pointer: egui::Pos2, allow_dock: bool) -> Result<(), Box<dyn Error>> {
+        let Some(index) = self.browser.tabs.iter().position(|tab| tab.id == id) else { return Ok(()) };
+        let origin = source.inner_position()?;
+        let scale = source.scale_factor();
+        let x = origin.x + (pointer.x as f64 * scale).round() as i32;
+        let y = origin.y + (pointer.y as f64 * scale).round() as i32;
+        let existing = allow_dock.then(|| self.dock_target(x, y, self.browser.tabs[index].pinned)).flatten();
+        let existing_target_needs_reparent = existing.is_some();
+        let (target, slot) = if let Some(pair) = existing { pair } else {
+            if self.browser.tabs.len() < 2 { return Ok(()) }
+            let (window, renderer) = self.make_window(events, Some(winit::dpi::PhysicalPosition::new(
+                x - (125. * scale) as i32, y - (16. * scale) as i32)))?;
+            self.browser.tabs[index].reparent(&window)?;
+            let mut state = WindowState::default();
+            state.shell.icons.connect(self.events.clone());
+            state.window = Some(window.clone());
+            state.renderer = Some(renderer);
+            self.parked.push(state);
+            self.browser.other_windows = true;
+            (window, 0)
+        };
+        if existing_target_needs_reparent { self.browser.tabs[index].reparent(&target)?; }
+        let tab = self.browser.tabs.remove(index);
+        self.shell.forget_tab(id);
+        let active = self.browser.active;
+        self.browser.active = if index < active {active - 1} else { active.min(self.browser.tabs.len().saturating_sub(1)) };
+        if index == active { self.browser.activate(source); }
+        self.schedule_main_frame();
+        let retire = self.browser.tabs.is_empty() && self.primary != Some(source.id());
+        self.select_window(target.id());
+        self.browser.mark_inactive();
+        let pinned = self.browser.tabs.iter().take_while(|t| t.pinned).count();
+        let slot = if tab.pinned {slot.min(pinned)} else {slot.max(pinned).min(self.browser.tabs.len())};
+        self.browser.tabs.insert(slot, tab);
+        self.browser.active = slot;
+        self.browser.activate(&target);
+        self.schedule_main_frame();
+        if retire {self.parked.retain(|s| s.window.as_ref().is_none_or(|w| w.id() != source.id()));}
+        self.browser.other_windows = !self.parked.is_empty();
+        target.focus_window();
+        Ok(())
+    }
+    fn tick(&mut self, event_loop: &ActiveEventLoop) {
+        if self.popup_due.is_some_and(|due| due <= Instant::now()) {
+            self.popup_due = None;
+            self.redraw_popup(event_loop);
+        }
+        let now = Instant::now();
+        let redraw = self.next_frame.is_some_and(|due| due <= now);
+        if redraw {
+            self.next_frame = None;
+            if let Some(window) = self.window.clone() {
+                self.redraw_main(&window, event_loop);
+            }
+        }
+        if self.prewarm_at.is_some_and(|due| now >= due) {
+            self.prewarm_at = None;
+            if self
+                .next_frame
+                .is_some_and(|due| due <= now + Duration::from_millis(20))
+                || redraw
+            {
+                self.prewarm_at = Some(now + Duration::from_millis(150));
+            } else if let Some(window) = &self.window {
+                if window.is_minimized() != Some(true) {
+                    self.browser.prewarm(window);
+                }
+            }
+        }
+    }
+
     fn redraw_main(&mut self, window: &Window, event_loop: &ActiveEventLoop) {
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 || window.is_minimized() == Some(true) {
@@ -171,7 +434,7 @@ impl App {
         let entering_settings = menu == Some(Menu::Settings) && self.shell.menu != menu;
         self.shell.menu = menu;
         if entering_settings {
-            self.browser.bookmark_job(bookmarks::Job::Detect);
+            if let Some(w) = &self.window { self.browser.bookmark_job(w.id(), bookmarks::Job::Detect); }
         }
         self.shell.popup = None;
         self.popup_anchor = None;
@@ -297,7 +560,7 @@ impl App {
     }
 
     fn request_window_command(&self, command: WindowCommand) {
-        let _ = self.events.send_event(Event::WindowCommand(command));
+        if let Some(w) = &self.window { let _ = self.events.send_event(Event::WindowCommand(w.id(), command)); }
     }
 
     fn schedule_geometry(&mut self) {
@@ -330,6 +593,7 @@ impl App {
             Shortcut::ReopenTab => self.browser.reopen_tab(window),
             Shortcut::SelectNumber(index) => self.browser.select_number(index, window),
             Shortcut::CloseTab => {
+                if self.browser.tabs.is_empty() { return; }
                 if window.fullscreen().is_some() {
                     self.request_window_command(WindowCommand::Fullscreen(false));
                 }
@@ -464,14 +728,15 @@ impl App {
             Action::Find(query, back) => self.browser.find(&query, back),
             Action::ResetZoom => self.browser.zoom_by(0),
             Action::AddTab => self.shortcut(Shortcut::NewTab, window),
-            Action::CloseTab(id) => self.shell.begin_close(id),
+            Action::CloseTab(id) => {
+                self.shell.begin_close(id);
+            }
             Action::FinishClose(id) => {
                 self.shell.forget_tab(id);
-                let last = self.browser.tabs.len() == 1 && self.browser.active_tab().id == id;
                 self.browser.close_tab(id, window);
-                if last {
-                    event_loop.exit();
-                }
+            }
+            Action::Detach(id, pointer, anchor) => {
+                let _ = self.events.send_event(Event::Transfer(window.id(), id, pointer, anchor));
             }
             Action::SelectTab(id) => self.browser.select_tab(id, window),
             Action::Address(address) => {
@@ -490,7 +755,7 @@ impl App {
             }
             Action::Minimize => self.request_window_command(WindowCommand::Minimize),
             Action::Maximize => self.request_window_command(WindowCommand::ToggleMaximized),
-            Action::CloseWindow => event_loop.exit(),
+            Action::CloseWindow => self.close_window(event_loop),
             Action::Drag => {
                 let _ = window.drag_window();
             }
@@ -524,6 +789,11 @@ impl App {
             }
             Action::PasswordToggle => {
                 self.shell.password_status = self.browser.toggle_passwords().err();
+                self.for_other_windows(|app, _| {
+                    if let Err(e) = app.browser.apply_passwords(app.browser.data.settings.save_passwords) {
+                        app.browser.status = Some(e);
+                    }
+                });
             }
             Action::PasswordManager => {
                 self.set_menu(Some(Menu::Passwords));
@@ -534,7 +804,7 @@ impl App {
             }
             Action::ImportLogins => {
                 self.shell.vault_importing = true;
-                self.browser.pick_password_csv();
+                self.browser.pick_password_csv(window.id());
             }
             Action::RemoveLogin(id) => {
                 match vault::Vault::open().and_then(|vault| vault.delete(id)) {
@@ -578,7 +848,10 @@ impl App {
                     self.shell.clear_pending = false;
                 }
             }
-            Action::AdBlock => self.browser.toggle_adblock(window),
+            Action::AdBlock => {
+                self.browser.toggle_adblock(window);
+                self.for_other_windows(|app, w| app.browser.refresh_adblock(w));
+            }
             Action::SetMenu(menu) => self.set_menu(menu),
             Action::SearchEngine(engine) => {
                 self.browser.data.settings.search = engine;
@@ -587,6 +860,17 @@ impl App {
             Action::Theme(theme) => {
                 self.browser.data.settings.theme = theme;
                 self.browser.save_settings();
+                self.for_other_windows(|app, peer| {
+                    app.browser.apply_webview_theme();
+                    apply_window_theme(peer, theme);
+                    if let Some(r) = &app.renderer { Shell::install_style(&r.context, theme); }
+                    if let Some((w,r)) = &app.popup_window {
+                        apply_window_theme(w, theme);
+                        Shell::install_style(&r.context, theme);
+                        app.popup_due = Some(Instant::now());
+                    }
+                    app.schedule_main_frame();
+                });
                 self.browser.apply_webview_theme();
                 apply_window_theme(window, theme);
                 if let Some(renderer) = &self.renderer {
@@ -657,7 +941,7 @@ impl App {
     fn start_bookmarks(&mut self, job: bookmarks::Job) {
         if !self.shell.busy {
             self.shell.busy = true;
-            self.browser.bookmark_job(job);
+            if let Some(w) = &self.window { self.browser.bookmark_job(w.id(), job); }
         }
     }
 }
@@ -667,33 +951,10 @@ impl ApplicationHandler<Event> for App {
         if self.window.is_some() {
             return;
         }
-        let icon = image::load_from_memory_with_format(
-            include_bytes!("../assets/silent-64.png"),
-            image::ImageFormat::Png,
-        )
-        .expect("embedded Silent PNG")
-        .into_rgba8();
-        let (width, height) = icon.dimensions();
-        let icon = winit::window::Icon::from_rgba(icon.into_raw(), width, height)
-            .expect("embedded Silent window icon");
-        let attributes = Window::default_attributes()
-            .with_title("Silent")
-            .with_window_icon(Some(icon.clone()))
-            .with_taskbar_icon(Some(icon))
-            .with_no_redirection_bitmap(true)
-            .with_decorations(false)
-            .with_undecorated_shadow(true)
-            .with_theme(Some(window_theme(self.browser.data.settings.theme)))
-            .with_inner_size(LogicalSize::new(1120, 720))
-            .with_min_inner_size(LogicalSize::new(800, 440));
-        let result = (|| -> Result<_, Box<dyn Error>> {
-            let window = Arc::new(event_loop.create_window(attributes)?);
-            style_window(&window, self.browser.data.settings.theme);
-            let renderer = Renderer::new(window.clone(), self.browser.data.settings.theme)?;
-            Ok((window, renderer))
-        })();
+        let result = self.make_window(event_loop, None);
         match result {
             Ok((window, renderer)) => {
+                self.window = Some(window.clone());
                 self.start_bookmarks(bookmarks::Job::Startup(
                     self.browser.data.settings.clone(),
                 ));
@@ -708,10 +969,11 @@ impl ApplicationHandler<Event> for App {
                 } else {
                     self.browser.restore_session(&window);
                 }
-                self.window = Some(window);
+                self.primary = Some(window.id());
                 self.prewarm_at = Some(Instant::now() + Duration::from_millis(350));
                 self.renderer = Some(renderer);
                 self.browser.start_memory_sampler();
+
             }
             Err(error) => {
                 show_startup_error(&error.to_string());
@@ -721,11 +983,43 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        let owner = match &event {
+            Event::Bookmarks(w, _) | Event::LoginsImported(w, _) | Event::PasswordsCleared(w, _) | Event::Transfer(w, ..) | Event::WindowCommand(w, _) => Some(*w),
+            Event::Load(_, g, _) | Event::Location(_, g, _) | Event::Title(_, g, _) |
+            Event::Video(_, g, _) | Event::Popup(_, g, _) | Event::WebKey(_, g, _) |
+            Event::SuspendFinished(_, g, ..) | Event::WebMessage(_, g, ..) |
+            Event::PageIcon {generation: g, ..} => self.parked.iter().find(|s|
+                s.tabs.iter().any(|t| t.generation() == Some(*g))).and_then(|s| s.window.as_ref().map(|w| w.id())),
+            _ => None,
+        };
+        if let Some(id) = owner {
+            self.select_window(id);
+            if self.window.as_ref().is_none_or(|w| w.id() != id)
+                && matches!(event, Event::WindowCommand(..) | Event::Transfer(..)) {
+                return;
+            }
+        }
         let Some(window) = self.window.clone() else {
             return;
         };
         match event {
-            Event::WindowCommand(command) => {
+            Event::Transfer(_, id, pointer, anchor) => {
+                if self.drag.is_some() { return; }
+                if !self.browser.tabs.iter().any(|tab| tab.id == id) { return; }
+                if self.browser.tabs.len() > 1 {
+                    // Ignore docking during the initial split; the native drag handles it on release.
+                    if let Err(error) = self.transfer_inner(event_loop, &window, id, pointer, false) {
+                        self.browser.status = Some(error.to_string());
+                        return;
+                    }
+                }
+                if let Some(w) = &self.window {
+                    self.drag = Some(WindowDrag {window: w.id(), tab: id,
+                        anchor_x: f64::from(anchor), last_position: None});
+                }
+                return;
+            }
+            Event::WindowCommand(_, command) => {
                 match command {
                     WindowCommand::Minimize => window.set_minimized(true),
                     WindowCommand::ToggleMaximized => {
@@ -787,7 +1081,7 @@ impl ApplicationHandler<Event> for App {
                     }
                 }
             }
-            Event::LoginsImported(result) => {
+            Event::LoginsImported(_, result) => {
                 self.shell.vault_importing = false;
                 match result {
                     Ok(Some((added, invalid))) => {
@@ -801,7 +1095,7 @@ impl ApplicationHandler<Event> for App {
                     Err(error) => self.shell.vault_message = Some(error),
                 }
             }
-            Event::PasswordsCleared(result) => {
+            Event::PasswordsCleared(_, result) => {
                 self.browser.finish_password_clear();
                 self.shell.clear_pending = false;
                 self.shell.password_status = Some(
@@ -816,9 +1110,13 @@ impl ApplicationHandler<Event> for App {
                 self.browser.status = Some(error);
             }
             Event::Maintenance(ram_changed) => {
+                self.for_other_windows(|app, _| {
+                    app.browser.sleep_background(true);
+                    if ram_changed && app.browser.on_new_tab() { app.schedule_main_frame(); }
+                });
                 self.browser.sleep_background(true);
                 self.browser.flush_history();
-                if self.browser.needs_prewarm()
+                if self.primary == Some(window.id()) && self.browser.needs_prewarm()
                     && self.prewarm_at.is_none()
                     && window.is_minimized() != Some(true)
                 {
@@ -841,12 +1139,17 @@ impl ApplicationHandler<Event> for App {
                 return;
             }
             Event::Favicon(host, image) => {
+                self.for_other_windows(|app, _| {
+                    app.shell.icons.receive(host.clone(), image.clone());
+                    if app.popup_window.is_some() { app.popup_icons.receive(host.clone(), image.clone()); }
+                    app.schedule_main_frame();
+                });
                 if self.popup_window.is_some() {
                     self.popup_icons.receive(host.clone(), image.clone());
                 }
                 self.shell.icons.receive(host, image);
             }
-            Event::Bookmarks(outcome) => {
+            Event::Bookmarks(_, outcome) => {
                 if let Some(found) = outcome.profiles {
                     self.shell.sources = Some(found);
                 }
@@ -883,6 +1186,7 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.select_window(id);
         if self
             .popup_window
             .as_ref()
@@ -998,7 +1302,7 @@ impl ApplicationHandler<Event> for App {
         };
         let repaint = renderer.input.on_window_event(&window, &event).repaint;
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.close_window(event_loop),
             WindowEvent::Resized(size) => {
                 if size.width == 0 || size.height == 0 {
                     return;
@@ -1021,39 +1325,17 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.popup_due.is_some_and(|due| due <= Instant::now()) {
-            self.popup_due = None;
-            self.redraw_popup(event_loop);
+        self.track_drag(event_loop);
+        let ids: Vec<_> = self.parked.iter().filter_map(|s| s.window.as_ref().map(|w| w.id()))
+            .chain(self.window.as_ref().map(|w| w.id())).collect();
+        let mut deadline = self.drag.as_ref().map(|_| Instant::now() + Duration::from_millis(8));
+        for id in ids {
+            self.select_window(id);
+            self.tick(event_loop);
+            deadline = deadline.into_iter().chain(self.next_frame).chain(self.popup_due)
+                .chain(self.prewarm_at).min();
         }
-        let now = Instant::now();
-        let redraw = self.next_frame.is_some_and(|due| due <= now);
-        if redraw {
-            self.next_frame = None;
-            if let Some(window) = self.window.clone() {
-                self.redraw_main(&window, event_loop);
-            }
-        }
-        if self.prewarm_at.is_some_and(|due| now >= due) {
-            self.prewarm_at = None;
-            if self
-                .next_frame
-                .is_some_and(|due| due <= now + Duration::from_millis(20))
-                || redraw
-            {
-                self.prewarm_at = Some(now + Duration::from_millis(150));
-            } else if let Some(window) = &self.window {
-                if window.is_minimized() != Some(true) {
-                    self.browser.prewarm(window);
-                }
-            }
-        }
-        let next = self
-            .next_frame
-            .into_iter()
-            .chain(self.popup_due)
-            .chain(self.prewarm_at)
-            .min();
-        event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {

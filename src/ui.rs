@@ -48,6 +48,7 @@ pub enum Action {
     Popup(Popup, Option<egui::Pos2>),
     TabCommand(u64, TabCommand),
     MoveTab(u64, usize),
+    Detach(u64, egui::Pos2, f32),
     MoveBookmark(String, String),
     EditBookmark(Option<String>, String, String),
     RestoreTabs,
@@ -127,6 +128,8 @@ pub struct Shell {
     pub edit_url: String,
     pub edit_error: Option<String>,
     find_query: String,
+    pub(crate) dock_marker: Option<usize>,
+    pub(crate) tab_rects: Vec<Rect>,
     drag_tab: Option<(u64, f32)>,
     drag_bookmark: Option<(String, f32)>,
     bar_scroll: f32,
@@ -447,7 +450,7 @@ impl Shell {
         let target = ((available - pinned) / total.max(1.) - 4.).clamp(84., 160.);
         let extent = total * (target + 4.) + pinned;
         let displayed = available.min(extent).max(1.);
-        let mut slots = Vec::new();
+        self.tab_rects.clear();
         let mut pin_boundary = left + pinned;
         let tab_area = Rect::from_min_size(pos2(left, y - 4.), vec2(displayed, 34.));
         let active = browser.active_tab().id;
@@ -475,7 +478,7 @@ impl Shell {
                             let fraction = self.tab_transitions[&tab.id].width(now);
                             let width = if tab.pinned { 34. } else { target } * fraction;
                             let (slot, _) = ui.allocate_exact_size(
-                                vec2(width + 4. * fraction, 34.),
+                                vec2(width + TAB_GAP * fraction, 34.),
                                 Sense::hover(),
                             );
                             let height = if tab.pinned { 34. } else { LINE };
@@ -486,7 +489,7 @@ impl Shell {
                             if index == 0 {
                                 pin_boundary = slot.left() + pinned;
                             }
-                            slots.push((index, tab.pinned, slot.center().x));
+                            self.tab_rects.push(slot);
                             let axis = slot.left();
                             let hit = ui.interact(
                                 slot,
@@ -496,7 +499,7 @@ impl Shell {
                             let pointer = ui.input(|i| i.pointer.interact_pos());
                             if hit.is_pointer_button_down_on()
                                 && ui.input(|i| i.pointer.primary_down())
-                                && drag_distance(ui).abs() > 4.
+                                && ui.input(|i| i.pointer.press_origin().zip(pointer).is_some_and(|(a,b)| a.distance(b) > 4.))
                                 && self.drag_tab.is_none()
                             {
                                 let grab = pointer
@@ -516,7 +519,7 @@ impl Shell {
                             let x = ui.ctx().animate_value_with_time(
                                 Id::new(("tab-slot", tab.id)),
                                 dragged_x.unwrap_or(axis),
-                                if dragged_x.is_some() { 0. } else { 0.15 },
+                                if self.drag_tab.is_some() || self.dock_marker.is_some() { 0. } else { 0.15 },
                             );
                             let row = slot.translate(vec2(dragged_x.unwrap_or(x) - axis, 0.));
                             if hit.secondary_clicked() {
@@ -545,6 +548,9 @@ impl Shell {
                             };
                             ui.painter().rect(row, 8., mix(mix(idle, over, hover), active, active_t),
                                 Stroke::new(1.0_f32, edge.gamma_multiply(active_t * fraction)));
+                            if dragged_x.is_some() {
+                                ui.painter().rect_stroke(row.shrink(0.5), 8., Stroke::new(1.2_f32, edge));
+                            }
                             if width < 18. {
                                 continue;
                             }
@@ -634,33 +640,38 @@ impl Shell {
                     });
                 });
         });
+        let mut marker = self.dock_marker;
         if let Some((id, grab)) = self.drag_tab {
             if let Some((index, tab)) = browser.tabs.iter().enumerate().find(|(_, t)| t.id == id) {
                 if let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) {
-                    let width = if tab.pinned { 34. } else { target }
-                        * self.tab_transitions[&id].width(now);
-                    let (left, right) = tab_drag_limits(tab_area, pin_boundary, tab.pinned);
-                    let center = (pointer.x - grab + width / 2.).clamp(left, right);
-                    if let Some(dest) = drag_destination(&slots, index, tab.pinned, center) {
-                        let marker = slots[dest].2
-                            + if dest > index {
-                                width * 0.5
-                            } else {
-                                -width * 0.5
-                            };
-                        draw_insertion(
-                            ui,
-                            tab_area,
-                            Id::new("tab-insertion"),
-                            marker.clamp(left, right),
-                        );
-                        actions.push(Action::MoveTab(id, dest));
+                    if pointer.y < tab_area.top() - 32. || pointer.y > tab_area.bottom() + 32.
+                        || pointer.x < top.left() - 32. || pointer.x > top.right() + 32. {
+                        if ui.input(|i| i.pointer.primary_down()) {
+                            self.drag_tab = None;
+                            actions.push(Action::Detach(id, pointer, left + grab));
+                        }
+                    } else {
+                        let pinned_count = browser.tabs.iter().take_while(|tab| tab.pinned).count();
+                        let insert = tab_insert_index(&self.tab_rects, pointer.x, pinned_count, tab.pinned);
+                        marker = Some(insert);
+                        let dest = insert - usize::from(insert > index);
+                        if dest != index {
+                            actions.push(Action::MoveTab(id, dest));
+                        }
                     }
                 }
             }
             if !ui.input(|i| i.pointer.primary_down()) {
                 self.drag_tab = None;
             }
+        }
+        if let Some(index) = marker {
+            let x = tab_insert_x(&self.tab_rects, index, tab_area.left());
+            let rect = Rect::from_center_size(
+                pos2(x, tab_area.center().y), vec2(2., LINE - 8.),
+            );
+            ui.painter().with_clip_rect(tab_area.expand2(vec2(3., 0.)))
+                .rect_filled(rect, 1., chrome(ui, Color32::WHITE));
         }
         let plus = tab_area.right() + 3.0;
         if control(
@@ -933,16 +944,20 @@ impl Shell {
         .stroke(Stroke::new(1.0_f32, chrome(ui, BORDER)));
         ui.put(memory, memory_button.sense(Sense::hover()))
             .on_hover_text("Физическая память Silent и его процессов WebView2 (Private Working Set)");
-        let center = body.center() - vec2(0.0, (body.height() * 0.06).clamp(0.0, 48.0));
+        let center = pos2(body.center().x, body.top() + body.height() * 0.435);
         let width = (body.width() - 60.0).clamp(240.0, 560.0);
         let search_rect =
             Rect::from_center_size(pos2(center.x, center.y + 53.0), vec2(width, 32.0));
-        draw_silent_logo(
-            ui.painter(),
-            pos2(center.x, search_rect.top() - 72.0),
-            34.0,
-            chrome(ui, Color32::WHITE),
-        );
+        let key = Id::new("start-logo-ssaa");
+        let cached = ui.ctx().data(|data| data.get_temp::<egui::TextureHandle>(key));
+        let logo = cached.unwrap_or_else(|| {
+            let texture = start_logo(ui.ctx());
+            ui.ctx().data_mut(|data| data.insert_temp(key, texture.clone()));
+            texture
+        });
+        ui.painter().image(logo.id(), Rect::from_center_size(
+            pos2(center.x, search_rect.top() - 80.), vec2(68., 68.)),
+            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), chrome(ui, Color32::WHITE));
         ui.painter().text(
             pos2(center.x, search_rect.top() - 26.0),
             Align2::CENTER_CENTER,
@@ -2238,6 +2253,40 @@ fn drag_distance(ui: &Ui) -> f32 {
             .map_or(0., |(now, start)| now.x - start.x)
     })
 }
+const TAB_GAP: f32 = 4.0;
+
+pub(crate) fn tab_insert_index(rects: &[Rect], cursor_x: f32, pinned_count: usize, pinned: bool) -> usize {
+    let index = rects.partition_point(|rect| rect.center().x < cursor_x);
+    let boundary = pinned_count.min(rects.len());
+    if pinned { index.min(boundary) } else { index.max(boundary) }
+}
+
+fn tab_insert_x(rects: &[Rect], index: usize, empty_left: f32) -> f32 {
+    let index = index.min(rects.len());
+    match (rects[..index].last(), rects.get(index)) {
+        (Some(left), Some(right)) => (left.right() + right.left()) * 0.5,
+        (None, Some(first)) => first.left() - TAB_GAP * 0.5,
+        (Some(last), None) => last.right() + TAB_GAP * 0.5,
+        (None, None) => empty_left,
+    }
+}
+
+#[test]
+fn insertion_uses_the_gap_between_unequal_scrolled_tabs() {
+    let rects = [
+        Rect::from_min_size(pos2(-12., 0.), vec2(34., 26.)),
+        Rect::from_min_size(pos2(26., 0.), vec2(160., 26.)),
+        Rect::from_min_size(pos2(190., 0.), vec2(84., 26.)),
+    ];
+    for (cursor, index, x) in [(-20., 0, -14.), (80., 1, 24.), (120., 2, 188.), (270., 3, 276.)] {
+        assert_eq!(tab_insert_index(&rects, cursor, 0, false), index);
+        assert_eq!(tab_insert_x(&rects, index, 88.), x);
+    }
+    assert_eq!(tab_insert_index(&rects, -20., 1, false), 1);
+    assert_eq!(tab_insert_index(&rects, 270., 1, true), 1);
+    assert_eq!(tab_insert_x(&[], 0, 88.), 88.);
+}
+
 fn drag_destination(
     slots: &[(usize, bool, f32)],
     current: usize,
@@ -2420,6 +2469,50 @@ fn text_box(ui: &mut Ui, bounds: Rect, id: Id, text: &mut String, hint: &str, fo
     submit
 }
 
+const LOGO_SIZE: usize = 256;
+
+fn logo_alpha() -> Vec<u8> {
+    const SIZE: usize = LOGO_SIZE;
+    const PAD: usize = 6;
+    let radius = (SIZE / 2 - PAD) as f32;
+    let mut alpha = vec![0u8; SIZE * SIZE];
+    for (i, pixel) in alpha.iter_mut().enumerate() {
+        if !(PAD..SIZE-PAD).contains(&(i % SIZE)) || !(PAD..SIZE-PAD).contains(&(i / SIZE)) {
+            continue;
+        }
+        let mut coverage = 0.0;
+        for sy in 0..4 {
+            for sx in 0..4 {
+                let x = ((i % SIZE) as f32 + (sx as f32 + 0.5) / 4. - SIZE as f32 / 2.).abs();
+                let y = ((i / SIZE) as f32 + (sy as f32 + 0.5) / 4. - SIZE as f32 / 2.).abs();
+                let distance = (radius - x).hypot(radius - y) - radius;
+                if x <= radius && y <= radius {
+                    coverage += (0.5 + distance / 1.25).clamp(0., 1.);
+                }
+            }
+        }
+        *pixel = (coverage * (255. / 16.)).round() as u8;
+    }
+    alpha
+}
+
+#[test]
+fn ssaa_logo_has_clear_padding() {
+    let alpha = logo_alpha();
+    assert!(alpha.contains(&255));
+    assert!(alpha.iter().any(|&a| a > 0 && a < 255));
+    for (i, &a) in alpha.iter().enumerate() {
+        if !(6..LOGO_SIZE-6).contains(&(i % LOGO_SIZE)) || !(6..LOGO_SIZE-6).contains(&(i / LOGO_SIZE)) {
+            assert_eq!(a, 0);
+        }
+    }
+}
+
+fn start_logo(ctx: &egui::Context) -> egui::TextureHandle {
+    ctx.load_texture("Silent star", egui::ColorImage { size: [LOGO_SIZE, LOGO_SIZE], pixels: logo_alpha().into_iter().map(Color32::from_white_alpha).collect() },
+        egui::TextureOptions { wrap_mode: egui::TextureWrapMode::ClampToEdge, ..egui::TextureOptions::LINEAR })
+}
+
 pub fn draw_silent_logo(painter: &Painter, center: egui::Pos2, radius: f32, color: Color32) {
     // Two cubic segments per quadrant form the concave side and rounded tip.
     let curves = [
@@ -2436,7 +2529,7 @@ pub fn draw_silent_logo(painter: &Painter, center: egui::Pos2, radius: f32, colo
             vec2(0.946, 0.035),
         ],
     ];
-    let feather = 0.7 / painter.ctx().pixels_per_point();
+    let feather = 1.25 / painter.ctx().pixels_per_point();
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(center, color);
     for quarter in 0..4 {
@@ -2451,7 +2544,9 @@ pub fn draw_silent_logo(painter: &Painter, center: egui::Pos2, radius: f32, colo
                 for _ in 0..quarter {
                     point = vec2(-point.y, point.x);
                 }
-                let edge = point.normalized() * feather;
+                let mut tangent = (b-a)*(u*u) + (c-b)*(2.*u*t) + (d-c)*(t*t);
+                for _ in 0..quarter { tangent = vec2(-tangent.y, tangent.x); }
+                let edge = vec2(tangent.y, -tangent.x).normalized() * feather;
                 mesh.colored_vertex(center + point * radius - edge * 0.5, color);
                 mesh.colored_vertex(center + point * radius + edge * 0.5, Color32::TRANSPARENT);
             }
