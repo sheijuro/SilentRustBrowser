@@ -4,7 +4,7 @@
   <p><strong>Быстрый минималистичный браузер для Windows. Больше места для сайта.</strong><br>
   Лёгкая оболочка без визуального шума и собственной телеметрии.</p>
   <p>
-    <img src="https://img.shields.io/badge/v1.1.0-242424" alt="v1.1.0">
+    <img src="https://img.shields.io/badge/v1.1.0-242424" alt="v1.1.1">
     <img src="https://img.shields.io/badge/Rust-242424?logo=rust" alt="Rust">
     <img src="https://img.shields.io/badge/WebView2-242424" alt="WebView2">
     <img src="https://img.shields.io/badge/Windows_10%2F11-x64-242424" alt="Windows 10/11 x64">
