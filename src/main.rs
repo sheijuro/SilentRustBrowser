@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use winit::platform::windows::WindowAttributesExtWindows;
+use winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
 
 mod adblock;
 mod bookmarks;
@@ -59,6 +59,73 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+use windows::Win32::{
+    Foundation::HWND,
+    Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+    UI::WindowsAndMessaging::{
+        GetWindowLongW, GetWindowPlacement, SetWindowLongW, SetWindowPlacement, SetWindowPos,
+        GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SWP_NOZORDER, WINDOWPLACEMENT, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,
+    },
+};
+
+struct FullscreenRestore {
+    placement: WINDOWPLACEMENT,
+    style: i32,
+    ex_style: i32,
+}
+
+impl FullscreenRestore {
+    fn enter(window: &Window, hwnd: HWND) -> windows::core::Result<Self> {
+        unsafe {
+            let mut monitor = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).ok()?;
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            GetWindowPlacement(hwnd, &mut placement)?;
+            let saved = Self {
+                placement,
+                style: GetWindowLongW(hwnd, GWL_STYLE),
+                ex_style: GetWindowLongW(hwnd, GWL_EXSTYLE),
+            };
+            let target_monitor = window.current_monitor();
+            // The undecorated shadow reserves one client pixel in WM_NCCALCSIZE.
+            window.set_undecorated_shadow(false);
+            if window.is_maximized() {
+                window.set_maximized(false);
+            }
+            // Keep winit's fullscreen flag and its taskbar notification in sync with the HWND.
+            window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(target_monitor)));
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE).0 as i32);
+            let r = monitor.rcMonitor;
+            if let Err(error) = SetWindowPos(hwnd, HWND_TOP, r.left, r.top,
+                r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER) {
+                saved.restore(window, hwnd)?;
+                return Err(error);
+            }
+            Ok(saved)
+        }
+    }
+
+    fn restore(&self, window: &Window, hwnd: HWND) -> windows::core::Result<()> {
+        window.set_fullscreen(None);
+        window.set_undecorated_shadow(true);
+        unsafe {
+            SetWindowLongW(hwnd, GWL_STYLE, self.style);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, self.ex_style);
+            SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE)?;
+            SetWindowPlacement(hwnd, &self.placement)
+        }
+    }
+}
+
 struct WindowDrag {
     window: WindowId,
     tab: u64,
@@ -71,6 +138,7 @@ struct App {
     parked: Vec<WindowState>,
     primary: Option<WindowId>,
     events: EventLoopProxy<Event>,
+    fullscreen_restore: Option<FullscreenRestore>,
     geometry_dirty: bool,
     browser: Browser,
     shell: Shell,
@@ -92,6 +160,7 @@ struct WindowState {
     active: usize,
     suggestions: bool,
     spare_view: Option<browser::Live>,
+    fullscreen_restore: Option<FullscreenRestore>,
     geometry_dirty: bool,
     shell: Shell,
     renderer: Option<Renderer>,
@@ -108,6 +177,7 @@ struct WindowState {
 
 impl WindowState {
     fn exchange(&mut self, app: &mut App) {
+        std::mem::swap(&mut self.fullscreen_restore, &mut app.fullscreen_restore);
         std::mem::swap(&mut self.geometry_dirty, &mut app.geometry_dirty);
         std::mem::swap(&mut self.shell, &mut app.shell);
         std::mem::swap(&mut self.renderer, &mut app.renderer);
@@ -132,6 +202,7 @@ impl App {
         App {
         drag: None, parked: Vec::new(), primary: None,
         events: events.clone(),
+        fullscreen_restore: None,
         geometry_dirty: false,
         browser,
         shell,
@@ -569,7 +640,7 @@ impl App {
     }
 
     fn fullscreen(&mut self, window: &Window, on: bool) {
-        if window.fullscreen().is_some() == on {
+        if self.fullscreen_restore.is_some() == on {
             return;
         }
         self.set_menu(None);
@@ -577,7 +648,17 @@ impl App {
         if !on {
             self.browser.exit_video();
         }
-        window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+        let Some(hwnd) = window_hwnd(window) else { return };
+        let result = if on {
+            FullscreenRestore::enter(window, hwnd).map(|saved| self.fullscreen_restore = Some(saved))
+        } else if let Some(saved) = &self.fullscreen_restore {
+            saved.restore(window, hwnd).map(|()| self.fullscreen_restore = None)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
+            self.browser.status = Some(error.to_string());
+        }
         self.schedule_geometry();
     }
     fn shortcut(&mut self, shortcut: Shortcut, window: &Window) {

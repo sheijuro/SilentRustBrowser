@@ -1793,6 +1793,7 @@ mod navigation_tests {
             restored_size: Option<PhysicalSize<u32>>,
             wait_for_paint: Instant,
             maximize_cycles: usize,
+            fullscreen_from_maximized: bool,
         }
 
         fn chrome_is_visible(window: &Window) -> bool {
@@ -1900,9 +1901,21 @@ mod navigation_tests {
                         self.app.browser.prewarm(&window);
                         self.app.shortcut(Shortcut::Fullscreen, &window);
                     }
-                    3 if ready && window.fullscreen().is_some() =>
-                        self.app.shortcut(Shortcut::Fullscreen, &window),
-                    4 if ready && window.fullscreen().is_none() =>
+                    3 if ready && window.fullscreen().is_some() => {
+                        let monitor = window.current_monitor().unwrap();
+                        assert_eq!(window.inner_position().unwrap(), monitor.position());
+                        assert_eq!(size, monitor.size());
+                        self.app.shortcut(Shortcut::Fullscreen, &window);
+                    }
+                    4 if ready && window.fullscreen().is_none() && !self.fullscreen_from_maximized => {
+                        assert_eq!(Some(size), self.restored_size);
+                        window.set_maximized(true);
+                        self.fullscreen_from_maximized = true;
+                        self.mode = 3;
+                        self.app.shortcut(Shortcut::Fullscreen, &window);
+                        return;
+                    }
+                    4 if ready && window.fullscreen().is_none() && window.is_maximized() =>
                         self.app.request_window_command(WindowCommand::Minimize),
                     5 if window.is_minimized() == Some(true) => window.set_minimized(false),
                     6 if ready && window.is_minimized() == Some(false) => {
@@ -1949,6 +1962,7 @@ mod navigation_tests {
             app: App {
                 drag: None, parked: vec![], primary: None,
                 events: events.create_proxy(),
+                fullscreen_restore: None,
                 geometry_dirty: false,
                 browser,
                 shell: Default::default(),
@@ -1967,6 +1981,7 @@ mod navigation_tests {
             restored_size: None,
             wait_for_paint: Instant::now(),
             maximize_cycles: 0,
+            fullscreen_from_maximized: false,
             page: format!("http://127.0.0.1:{}/a", std::env::var("SILENT_NAV_PORT").unwrap()),
         };
         events.run_app(&mut smoke).unwrap();
